@@ -1,0 +1,152 @@
+name: platform-backend CI/CD
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths: ["platform-backend/**"]
+  pull_request:
+    paths: ["platform-backend/**"]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: platform-backend
+
+jobs:
+  ci:
+    name: Python CI
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: platform-backend/requirements.lock
+
+      - name: Install tooling
+        run: python -m pip install --upgrade pip-tools==7.6.1 pip-audit==2.10.1
+
+      - name: Verify lock file satisfies dependency inputs
+        # Only compares "package==version" pairs against requirements.in (to
+        # catch real drift, e.g. someone forgetting to regenerate the lock
+        # file). Deliberately does not compare the hash list itself -- the
+        # published wheel set for an already-released version keeps growing
+        # upstream (same version, new hashes), so a byte-for-byte hash
+        # comparison would trigger false alarms on upstream churn instead of
+        # catching an actual problem.
+        run: |
+          python -m piptools compile --cache-dir .pip-tools-cache --constraint requirements.lock --strip-extras --no-header --output-file /tmp/requirements.constrained.lock requirements.in
+          diff <(grep -E '^[A-Za-z0-9_.-]+==' requirements.lock | awk '{print $1}' | sort) \
+               <(grep -E '^[A-Za-z0-9_.-]+==' /tmp/requirements.constrained.lock | awk '{print $1}' | sort)
+
+      - name: Install locked dependencies
+        run: python -m pip install --require-hashes -r requirements.lock
+
+      - name: Check dependency consistency
+        run: python -m pip check
+
+      - name: Audit locked dependencies
+        run: python -m pip_audit --cache-dir .pip-audit-cache -r requirements.lock
+
+      - name: Compile Python files
+        run: python -m py_compile app/*.py
+
+      - name: Run tests
+        run: python -m pytest -q
+
+  docker:
+    if: vars.EXPERIMENTAL_PUBLISH_ENABLED == 'true' && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    name: Build And Publish Image
+    runs-on: ubuntu-latest
+    needs: ci
+    permissions:
+      contents: write
+      packages: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Compute image tags
+        id: image
+        shell: bash
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          image="ghcr.io/${owner}/engops-api"
+          short_sha="${GITHUB_SHA::12}"
+          tags="${image}:sha-${short_sha}"
+
+          if [[ "${GITHUB_REF_TYPE}" == "branch" && "${GITHUB_REF_NAME}" == "main" ]]; then
+            tags="${tags}"$'\n'"${image}:main"
+          fi
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            tags="${tags}"$'\n'"${image}:${GITHUB_REF_NAME}"
+          fi
+
+          {
+            echo "image=${image}"
+            echo "tag=sha-${short_sha}"
+            echo "tags<<EOF"
+            echo "${tags}"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: platform-backend
+          file: platform-backend/Dockerfile
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.image.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Update GitOps image tag
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        working-directory: .
+        shell: bash
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}:${{ steps.image.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          file="platform-gitops/apps/engops-api/deployment.yaml"
+          perl -0pi -e 's#image:\s*ghcr\.io/[^\s]+/engops-api:\S+#image: '"${IMAGE}"'#' "${file}"
+
+          if ! grep -q "image: ${IMAGE}" "${file}"; then
+            echo "Failed to update ${file}" >&2
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git diff --quiet -- "${file}"; then
+            echo "GitOps image already ${IMAGE}"
+            exit 0
+          fi
+
+          git add "${file}"
+          git commit -m "Deploy engops-api ${GITHUB_SHA::12}"
+          git push origin HEAD:main

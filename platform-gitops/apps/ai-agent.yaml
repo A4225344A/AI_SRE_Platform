@@ -1,0 +1,105 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: ai-agent }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: ai-agent } }
+  template:
+    metadata: { labels: { app: ai-agent } }
+    spec:
+      serviceAccountName: ai-agent          # dedicated ServiceAccount with least-privilege RBAC
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: agent
+          image: ghcr.io/your-org/ai-agent:replace-with-your-image-tag
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+          ports: [{ containerPort: 8080, name: http }]
+          env:
+            - { name: LITELLM_URL,  value: "http://litellm:4000" }
+            - { name: PRESIDIO_URL, value: "http://presidio:3000" }
+            - { name: PROM_URL,     value: "http://kps-kube-prometheus-stack-prometheus.monitoring.svc:9090" }
+            - name: PGHOST
+              valueFrom:
+                configMapKeyRef: { name: platform-config, key: PGHOST }
+            - { name: AWS_REGION,   value: "ap-northeast-1" }
+            - { name: TARGET_NAMESPACE, value: "default" }
+            - { name: AGENT_VERSION,    value: "sha-bd5d4221ecca" }
+            - name: ALERT_EMAIL
+              valueFrom:
+                configMapKeyRef: { name: platform-config, key: alert-email }
+            - name: ENGOPS_UI_URL
+              valueFrom:
+                configMapKeyRef: { name: platform-config, key: engops-ui-url, optional: true }
+            # Notifications now go through SNS (see platform-infra/modules/aws-infra/sns.tf);
+            # ALERT_EMAIL is only used to name the intended recipient in the email body,
+            # it is no longer the SES source address.
+            - name: SNS_ALERT_TOPIC_ARN
+              valueFrom:
+                configMapKeyRef: { name: platform-config, key: sns-topic-arn }
+            - name: ALERT_WEBHOOK_TOKEN
+              valueFrom:
+                secretKeyRef: { name: platform-secrets, key: alert-webhook-token }
+            # optional: true -- until this key is set, the read-only incident Q&A endpoint
+            # simply keeps returning 401; it won't fail the whole pod with CreateContainerConfigError.
+            - name: ASK_TOKEN
+              valueFrom:
+                secretKeyRef: { name: platform-secrets, key: ask-token, optional: true }
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: platform-secrets
+                  key: ai-agent-ses-access-key-id
+                  optional: true
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: platform-secrets
+                  key: ai-agent-ses-secret-access-key
+                  optional: true
+            # This line defines the tracing backend; switching to Langfuse/Jaeger/OpenObserve
+            # only requires changing this value.
+            - { name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://tempo.monitoring.svc:4318" }
+            - { name: OTEL_EXPORTER_OTLP_LOGS_ENDPOINT, value: "http://otel-collector:4318/v1/logs" }
+            - { name: OTEL_SERVICE_NAME, value: "w3-ai-agent" }
+            # Set this to false when switching to a model that doesn't support json_schema
+            - { name: USE_STRUCTURED_OUTPUT, value: "true" }
+            - { name: REQUIRE_HUMAN_APPROVAL, value: "true" }
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef: { name: platform-secrets, key: postgres-password }
+            - name: LITELLM_MASTER_KEY
+              valueFrom:
+                secretKeyRef: { name: platform-secrets, key: litellm-master-key }
+          resources:
+            requests: { memory: "256Mi", cpu: "100m" }
+            limits:   { memory: "512Mi" }
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8080 }
+            initialDelaySeconds: 10
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ai-agent
+  labels: { app: ai-agent }   # selected by the dedicated ServiceMonitor via this Service metadata label
+spec:
+  selector: { app: ai-agent }
+  ports: [{ name: http, port: 8080, targetPort: 8080 }]
+---
+# Dedicated ServiceMonitor, not shared with the one for the other business service;
+# note that its selector matches the Service metadata labels above
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: ai-agent
+  namespace: monitoring
+  labels: { release: kps }
+spec:
+  namespaceSelector: { matchNames: ["default"] }
+  selector: { matchLabels: { app: ai-agent } }
+  endpoints: [{ port: http, path: /metrics, interval: 30s }]

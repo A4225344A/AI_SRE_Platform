@@ -1,0 +1,8 @@
+.venv/
+.venv312/
+__pycache__/
+.pytest_cache/
+*.pyc
+.env
+.pip-tools-cache/
+.pip-audit-cache/

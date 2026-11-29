@@ -1,0 +1,33 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata: { name: platform-apps, namespace: argocd }
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/your-org/platform.git
+    targetRevision: main
+    path: platform-gitops/apps
+    directory:
+      # Subdirectories under apps/ (e.g. apps/engops-api/) hold K8s manifests that also need
+      # to be applied. With the default recurse=false, ArgoCD never descends into them, so the
+      # Deployment/RBAC/CronJob resources under apps/engops-api/ would never be auto-synced and
+      # every update would require a manual kubectl apply.
+      # Found and fixed on 2026-09-04.
+      recurse: true
+      # apps/litellm-conf/tw_recognizers.json is a plain data file (a JSON array of PII
+      # recognizer definitions), not a K8s manifest. With recurse enabled, ArgoCD would try
+      # to parse it as a resource and fail outright (Failed to unmarshal), breaking manifest
+      # generation for the whole app and leaving SYNC STATUS as Unknown. It must be excluded
+      # explicitly -- enabling recurse alone isn't enough.
+      exclude: "litellm-conf/**"
+  destination: { server: https://kubernetes.default.svc, namespace: default }
+  syncPolicy:
+    # Manual sync until repository, images, ConfigMap and Secrets are configured.
+    syncOptions:
+      - RespectIgnoreDifferences=true
+      - ServerSideApply=true
+  ignoreDifferences:
+    - group: apps
+      kind: Deployment
+      jsonPointers:
+        - /spec/replicas

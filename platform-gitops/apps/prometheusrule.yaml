@@ -1,0 +1,84 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: platform-alerts
+  namespace: monitoring
+  labels: { release: kps }
+spec:
+  groups:
+    - name: platform.rules
+      rules:
+        # Cases the readiness/liveness probes can't catch: sustained restarts = CrashLoop,
+        # which is when the AI agent should be paged
+        - alert: PodCrashLooping
+          expr: increase(kube_pod_container_status_restarts_total{namespace="default"}[10m]) > 3
+          for: 2m
+          labels:
+            severity: warning
+            # Passing the pod name is the most reliable option: ai-agent resolves it via the
+            # Pod -> ReplicaSet -> Deployment ownerReference chain.
+            # The container name isn't used because it isn't guaranteed to match the Deployment name.
+            service: "{{ $labels.pod }}"
+          annotations:
+            summary: "{{ $labels.pod }} has restarted more than 3 times in 10 minutes"
+
+        - alert: HighErrorRate
+          expr: |
+            sum by (service) (rate(http_requests_received_total{namespace="default",code=~"5.."}[5m]))
+            /
+            sum by (service) (rate(http_requests_received_total{namespace="default"}[5m])) > 0.05
+          for: 3m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.service }} 5xx error rate exceeds 5%"
+
+        - alert: PodNotReady
+          expr: kube_pod_status_ready{namespace="default",condition="false"} == 1
+          for: 5m
+          labels:
+            severity: warning
+            service: "{{ $labels.pod }}"
+          annotations:
+            summary: "{{ $labels.pod }} has not become Ready for over 5 minutes"
+
+        # A growing queue backlog means the agent isn't draining its work
+        - alert: AgentQueueBacklog
+          expr: ai_agent_queue_pending > 5
+          for: 10m
+          labels: { severity: warning, service: "ai-agent" }
+          annotations:
+            summary: "ai-agent queue backlog for over 10 minutes; diagnosis may be stuck"
+
+        # Postgres-internal-state alerts, tied to the postgres_exporter deployment below.
+        # At the point these three rules are added, postgres_exporter doesn't exist yet, so
+        # they'll initially show no data -- the same situation as AgentQueueBacklog above
+        # (ai-agent isn't deployed yet either). This is expected for declarative rules; they
+        # start producing data once postgres_exporter is deployed.
+        #
+        - alert: PostgresLockWait
+          # pg_locks_count in v0.20.1 only counts by lock mode, with no granted dimension,
+          # so it can't be used to determine "currently waiting." The stat_activity collector
+          # already exposes wait_event_type / wait_event; use this rule for genuine lock waits.
+          expr: sum(pg_stat_activity_count{wait_event_type="Lock"}) > 0
+          for: 2m
+          labels: { severity: warning, service: "postgres" }
+          annotations:
+            summary: "A Postgres connection has been waiting on a lock for over 2 minutes"
+            description: "Application-layer timeouts may stem from a database lock wait; restarting the downstream application usually doesn't help."
+
+        - alert: PostgresLongTransaction
+          expr: pg_stat_activity_max_tx_duration{state="active"} > 300
+          for: 1m
+          labels: { severity: warning, service: "postgres" }
+          annotations:
+            summary: "Postgres has a transaction running longer than 5 minutes"
+
+        - alert: PostgresConnectionsHigh
+          expr: sum(pg_stat_activity_count) / max(pg_settings_max_connections) > 0.8
+          for: 3m
+          labels: { severity: warning, service: "postgres" }
+          annotations:
+            summary: "Postgres connection count exceeds 80% of the max"
+          # Both the numerator and denominator are first aggregated into a label-less instant
+          # vector, so this doesn't depend on whether the exporter attaches server/target
+          # labels to pg_settings_*.

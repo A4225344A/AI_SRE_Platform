@@ -1,0 +1,57 @@
+name: platform-infra Terraform Plan
+on:
+  workflow_dispatch:
+    inputs:
+      tf_targets:
+        description: "Optional Terraform target addresses, separated by spaces, commas, or new lines."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  id-token: write   # Required for the OIDC token exchange
+  contents: read
+
+env:
+  TF_VAR_alert_email: ${{ vars.ALERT_EMAIL }}
+
+defaults:
+  run:
+    working-directory: platform-infra
+
+jobs:
+  plan:
+    if: vars.EXPERIMENTAL_DEPLOYMENT_ENABLED == 'true' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.GHA_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+      - run: terraform init
+      - name: Build Terraform target args
+        env:
+          TF_TARGETS: ${{ github.event.inputs.tf_targets || '' }}
+        run: |
+          python - <<'PY' > tf-target-args.txt
+          import os
+          import re
+
+          targets = [
+              value.strip()
+              for value in re.split(r"[\s,]+", os.environ.get("TF_TARGETS", ""))
+              if value.strip()
+          ]
+          for target in targets:
+              if not re.fullmatch(r"[A-Za-z0-9_.\-[\]\"/]+", target):
+                  raise SystemExit(f"invalid terraform target: {target}")
+              print(f"-target={target}")
+          PY
+      - name: Terraform plan
+        run: |
+          mapfile -t TARGET_ARGS < tf-target-args.txt
+          terraform plan -no-color "${TARGET_ARGS[@]}"

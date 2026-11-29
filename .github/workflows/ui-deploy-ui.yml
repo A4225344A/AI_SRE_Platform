@@ -1,0 +1,134 @@
+name: platform-ui Deploy EngOps UI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["platform-ui/**"]
+  pull_request:
+    paths: ["platform-ui/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-engops-ui-${{ github.ref }}
+  cancel-in-progress: true
+
+# The four account-specific values below always come from repo variables, with no hardcoded fallback --
+# set AWS_REGION / GHA_APP_DEPLOY_ROLE_ARN / UI_BUCKET / CLOUDFRONT_DISTRIBUTION_ID under
+# Settings -> Secrets and variables -> Actions -> Variables before running this workflow.
+# Leaving them unset will fail immediately at the configure-aws-credentials / aws s3 sync steps.
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  AWS_ROLE_ARN: ${{ vars.GHA_APP_DEPLOY_ROLE_ARN }}
+  UI_BUCKET: ${{ vars.UI_BUCKET }}
+  CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+
+defaults:
+  run:
+    working-directory: platform-ui
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22.12.0"
+          cache: npm
+          cache-dependency-path: platform-ui/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Build
+        run: npm run build
+
+      - name: Write build metadata
+        run: |
+          node -e "const fs = require('node:fs'); const sha = process.env.GITHUB_SHA || ''; fs.writeFileSync('dist/version.json', JSON.stringify({ commit: sha, short_commit: sha.slice(0, 12), ref: process.env.GITHUB_REF, run_id: process.env.GITHUB_RUN_ID, run_attempt: process.env.GITHUB_RUN_ATTEMPT, built_at: new Date().toISOString() }, null, 2) + '\n');"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: engops-ui-dist
+          path: platform-ui/dist/
+          if-no-files-found: error
+
+  deploy:
+    name: Deploy To CloudFront
+    runs-on: ubuntu-latest
+    needs: build
+    if: vars.EXPERIMENTAL_DEPLOYMENT_ENABLED == 'true' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: engops-ui-dist
+          path: platform-ui/dist
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Upload immutable assets
+        run: |
+          aws s3 sync dist/ "s3://${UI_BUCKET}/" \
+            --delete \
+            --exclude "index.html" \
+            --exclude "version.json" \
+            --cache-control "public,max-age=31536000,immutable"
+
+      - name: Upload HTML shell
+        run: |
+          aws s3 cp dist/index.html "s3://${UI_BUCKET}/index.html" \
+            --cache-control "no-cache,no-store,must-revalidate" \
+            --content-type "text/html; charset=utf-8"
+
+      - name: Upload build metadata
+        run: |
+          aws s3 cp dist/version.json "s3://${UI_BUCKET}/version.json" \
+            --cache-control "no-cache,no-store,must-revalidate" \
+            --content-type "application/json; charset=utf-8"
+
+      - name: Invalidate CloudFront
+        id: invalidation
+        run: |
+          invalidation_id="$(aws cloudfront create-invalidation \
+            --distribution-id "${CLOUDFRONT_DISTRIBUTION_ID}" \
+            --paths "/*" \
+            --query 'Invalidation.Id' \
+            --output text)"
+          echo "id=${invalidation_id}" >> "${GITHUB_OUTPUT}"
+
+      - name: Wait for invalidation
+        run: |
+          aws cloudfront wait invalidation-completed \
+            --distribution-id "${CLOUDFRONT_DISTRIBUTION_ID}" \
+            --id "${{ steps.invalidation.outputs.id }}"
+
+      - name: Verify deployed version
+        run: |
+          domain="$(aws cloudfront get-distribution \
+            --id "${CLOUDFRONT_DISTRIBUTION_ID}" \
+            --query 'Distribution.DomainName' \
+            --output text)"
+          remote_version="$(curl -fsS "https://${domain}/version.json?run=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}")"
+          echo "${remote_version}"
+          printf '%s' "${remote_version}" | grep -F "\"commit\": \"${GITHUB_SHA}\""

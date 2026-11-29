@@ -1,0 +1,56 @@
+prometheus:
+  prometheusSpec:
+    retention: 7d
+    scrapeInterval: 30s
+    resources: { requests: { memory: "512Mi" }, limits: { memory: "1Gi" } }
+    # The 88.x upstream chart still supports these two switches. Setting them to false means
+    # Helm won't automatically inject a release=<release-name> selector; combined with {},
+    # this selects all PrometheusRule/ServiceMonitor resources in the namespace.
+    ruleSelectorNilUsesHelmValues: false
+    ruleSelector: {}
+    serviceMonitorSelectorNilUsesHelmValues: false
+    serviceMonitorSelector: {}
+grafana:
+  admin:
+    existingSecret: "platform-secrets"
+    userKey: "admin-user"
+    passwordKey: "grafana-admin-password"
+  # Pre-wires the Tempo data source, ready to use once Tempo is deployed
+  additionalDataSources:
+    - name: Tempo
+      type: tempo
+      access: proxy
+      url: http://tempo.monitoring.svc:3200
+      uid: tempo
+alertmanager:
+  enabled: true
+  alertmanagerSpec:
+    secrets:
+      - ai-agent-webhook-token
+  config:
+    route:
+      group_by: ['alertname', 'service']
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 1h
+      receiver: 'ai-agent'
+      routes:
+        # Watchdog is kube-prometheus-stack's built-in heartbeat alert; it shouldn't page the AI agent
+        - matchers: [ 'alertname = "Watchdog"' ]
+          receiver: 'null'
+        # AgentQueueBacklog monitors ai-agent itself; webhooking back to the same queue would
+        # just add one more task while it's already backlogged, and if the agent is down it
+        # can't notify itself anyway. The alert stays visible in Prometheus/Alertmanager but
+        # isn't routed back to ai-agent.
+        - matchers: [ 'alertname = "AgentQueueBacklog"' ]
+          receiver: 'null'
+    receivers:
+      - name: 'null'
+      - name: 'ai-agent'
+        webhook_configs:
+          - url: 'http://ai-agent.default.svc.cluster.local:8080/alert'
+            http_config:
+              authorization:
+                type: Bearer
+                credentials_file: /etc/alertmanager/secrets/ai-agent-webhook-token/token
+            send_resolved: false

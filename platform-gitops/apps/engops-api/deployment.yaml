@@ -1,0 +1,122 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: engops-api
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: engops-api
+  template:
+    metadata:
+      labels:
+        app: engops-api
+    spec:
+      serviceAccountName: engops-api
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: api
+          image: ghcr.io/your-org/engops-api:replace-with-your-image-tag
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: PGHOST
+              valueFrom:
+                configMapKeyRef:
+                  name: platform-config
+                  key: PGHOST
+            - name: PGUSER
+              value: postgres
+            - name: PGDATABASE
+              value: postgres
+            - name: PROM_URL
+              value: "http://kps-kube-prometheus-stack-prometheus.monitoring.svc:9090"
+            # Set this value to the GitHub owner and repository used for GitOps.
+            - name: GITOPS_REPO
+              value: your-org/platform
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: platform-secrets
+                  key: postgres-password
+            - name: ENGOPS_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: platform-secrets
+                  key: engops-api-token
+            - name: ENGOPS_API_ORIGIN_VERIFY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: platform-secrets
+                  key: engops-api-token
+            - name: ENGOPS_DECISION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: platform-secrets
+                  key: engops-decision-token
+                  optional: true
+            # Until this is set, /api/v1/incidents/{id}/ask always returns 503; other endpoints are unaffected.
+            - name: ASK_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: platform-secrets
+                  key: ask-token
+                  optional: true
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          resources:
+            requests:
+              memory: 192Mi
+              cpu: 100m
+            limits:
+              memory: 320Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: engops-api
+  namespace: default
+  labels:
+    app: engops-api
+spec:
+  selector:
+    app: engops-api
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: engops-api
+  namespace: monitoring
+  labels:
+    release: kps
+spec:
+  namespaceSelector:
+    matchNames: [default]
+  selector:
+    matchLabels:
+      app: engops-api
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 30s

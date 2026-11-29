@@ -1,0 +1,120 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: litellm }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: litellm } }
+  template:
+    metadata:
+      labels: { app: litellm }   # deliberately omits tier: app so it isn't picked up by the generic ServiceMonitor selector
+      annotations:
+        platform.local/config-revision: "2026-08-30-bedrock-judge"
+    spec:
+      containers:
+        - name: litellm
+          image: ghcr.io/berriai/litellm:v1.98.0   # pinned because main-latest has been deprecated; pin to a digest after the first deploy
+          args: ["--config", "/config/config.yaml"]
+          env:
+            # Without this key, any pod in the cluster could burn through your Bedrock quota for free
+            - name: LITELLM_MASTER_KEY
+              valueFrom:
+                secretKeyRef: { name: platform-secrets, key: litellm-master-key }
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef: { name: bedrock-aws-creds, key: AWS_ACCESS_KEY_ID }
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef: { name: bedrock-aws-creds, key: AWS_SECRET_ACCESS_KEY }
+            - { name: AWS_REGION, value: "ap-northeast-1" }
+            - { name: AWS_DEFAULT_REGION, value: "ap-northeast-1" }
+            # PII guardrail requires both the analyzer and anonymizer endpoints
+            - { name: PRESIDIO_ANALYZER_API_BASE,   value: "http://presidio:3000" }
+            - { name: PRESIDIO_ANONYMIZER_API_BASE, value: "http://presidio-anonymizer:3000" }
+            # OTel export at the gateway layer records every call, regardless of whether
+            # the caller is the agent, an indexing script, or an evaluation script
+            - { name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://tempo.monitoring.svc:4318" }
+            - { name: OTEL_SERVICE_NAME, value: "litellm" }
+          ports: [{ containerPort: 4000 }]
+          resources:
+            requests: { memory: "512Mi", cpu: "100m" }
+            limits:   { memory: "1Gi" }
+          readinessProbe:
+            httpGet: { path: /health/liveliness, port: 4000 }
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          volumeMounts:
+            - { name: cfg, mountPath: /config }
+            - { name: recognizers, mountPath: /config/recognizers }
+      volumes:
+        - name: cfg
+          configMap: { name: litellm-config }
+        - name: recognizers
+          configMap: { name: litellm-recognizers }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: litellm-config }
+data:
+  config.yaml: |
+    model_list:
+      # "judge" is an abstract alias -- swapping the underlying model here requires no changes to agent.py.
+      - model_name: judge
+        litellm_params:
+          model: bedrock/jp.anthropic.claude-haiku-4-5-20251001-v1:0
+          aws_region_name: ap-northeast-1
+      - model_name: judge-strong
+        litellm_params:
+          # Note the jp. prefix -- newer Claude models like Haiku 4.5 can't be invoked with
+          # a bare model ID and require a cross-region inference profile instead.
+          # Using bedrock/anthropic.claude-haiku-4-5-... returns:
+          #   ValidationException: on-demand throughput isn't supported for this model
+          # That error gives no hint that a prefix is needed, so this is easy to get stuck on.
+          # The prefix depends on the source region (jp. for Japan, us. for US, eu. for Europe,
+          # au. for Australia) -- check the Cross-Region Inference page in the Bedrock console
+          # for the correct value.
+          model: bedrock/jp.anthropic.claude-haiku-4-5-20251001-v1:0
+          aws_region_name: ap-northeast-1
+      - model_name: embed
+        litellm_params:
+          model: bedrock/amazon.titan-embed-text-v2:0
+          aws_region_name: ap-northeast-1
+      # Local fallback: switch to Ollama by uncommenting this block (keep model_name unchanged)
+      # - model_name: judge
+      #   litellm_params:
+      #     model: ollama/llama3.2
+      #     api_base: http://ollama:11434
+
+    # PII masking happens at the gateway layer, not in the application
+    guardrails:
+      - guardrail_name: "presidio-pii"
+        litellm_params:
+          guardrail: presidio
+          mode: "pre_call"
+          presidio_language: "en"
+          presidio_ad_hoc_recognizers: "/config/recognizers/tw_recognizers.json"
+          pii_entities_config:
+            EMAIL_ADDRESS: "MASK"
+            IP_ADDRESS:    "MASK"
+            PHONE_NUMBER:  "MASK"
+            CREDIT_CARD:   "MASK"
+            PERSON:        "MASK"
+            TW_ID:         "MASK"
+          default_on: true
+
+    router_settings:
+      # Automatically escalate to the stronger model when the judge call fails;
+      # only after that also fails does the agent fall back to notify_only
+      fallbacks: [{ "judge": ["judge-strong"] }]
+      num_retries: 2
+
+    litellm_settings:
+      callbacks: ["otel"]        # traces are exported via OTLP; the backend is determined by environment variables
+      drop_params: true          # automatically drop unsupported parameters to improve compatibility when swapping models
+
+    general_settings:
+      master_key: os.environ/LITELLM_MASTER_KEY
+---
+apiVersion: v1
+kind: Service
+metadata: { name: litellm }
+spec: { selector: { app: litellm }, ports: [{ port: 4000 }] }

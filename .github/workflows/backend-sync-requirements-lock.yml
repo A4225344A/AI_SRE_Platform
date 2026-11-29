@@ -1,0 +1,48 @@
+name: platform-backend Sync requirements.lock
+
+# Manually triggered: regenerates requirements.lock in a Linux + Python 3.12
+# environment matching the Dockerfile/CI exactly, then commits the result
+# back automatically. Local dev machines are often Windows, where running
+# pip-compile would resolve Windows-only dependencies (colorama, tzdata) and
+# miss Linux-only ones (uvloop) -- the two environments inherently produce
+# different lock files. After changing requirements.in (upgrading or adding
+# a dependency), run this workflow instead of regenerating the lock file
+# locally.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    working-directory: platform-backend
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Regenerate requirements.lock
+        run: |
+          python -m pip install --upgrade pip-tools==7.6.1
+          python -m piptools compile --upgrade --generate-hashes --strip-extras --no-header --output-file requirements.lock requirements.in
+
+      - name: Commit and push if changed
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet -- requirements.lock; then
+            echo "requirements.lock unchanged, skipping"
+            exit 0
+          fi
+          git add requirements.lock
+          git commit -m "chore: sync requirements.lock with Linux/Python 3.12 resolution"
+          git push

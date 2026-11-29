@@ -1,0 +1,11 @@
+# Architecture example only; values below are placeholders.
+# The validation workflow does not render or deploy this file.
+# Configure values through a private deployment repo/channel; see docs/EXPERIMENT-SETUP.md.
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: platform-config }
+data:
+  PGHOST: "REPLACE_WITH_YOUR_PGHOST"
+  alert-email: "REPLACE_WITH_YOUR_ALERT_EMAIL"
+  sns-topic-arn: "REPLACE_WITH_YOUR_SNS_TOPIC_ARN"
+  engops-ui-url: "REPLACE_WITH_YOUR_ENGOPS_UI_URL"

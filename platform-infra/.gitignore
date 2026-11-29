@@ -1,0 +1,38 @@
+# Terraform
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+*.tfvars
+!example.tfvars
+# bootstrap-oidc/terraform.tfvars is intentionally tracked in version control: it only holds
+# non-sensitive settings such as the github_org/repo name. Committing it keeps `apply` simple
+# and lets anyone reusing this codebase see at a glance which value to change (there's a
+# reminder comment at the top of the file) - it is not sensitive data, unlike the other
+# .tfvars files excluded above.
+!bootstrap-oidc/terraform.tfvars
+*.tfvars.json
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editor
+.vscode/
+.idea/
+
+# Env / secrets
+.env
+.env.*
+
+# Python
+__pycache__/
+*.pyc

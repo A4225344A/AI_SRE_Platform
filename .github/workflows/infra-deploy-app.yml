@@ -1,0 +1,55 @@
+name: platform-infra Deploy App to Verify Instance
+on:
+  workflow_dispatch: {}   # Manual testing trigger; doesn't require an actual push from the app
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    if: vars.EXPERIMENTAL_DEPLOYMENT_ENABLED == 'true' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production   # Reuses the existing gha_apply trust scope; no new AWS role needed
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.GHA_APPLY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Look up the verification host's instance ID by tag
+        id: instance
+        run: |
+          ID=$(aws ec2 describe-instances \
+            --filters "Name=tag:Name,Values=${{ vars.PROJECT_NAME }}-verify" "Name=instance-state-name,Values=running" \
+            --query 'Reservations[0].Instances[0].InstanceId' --output text)
+          if [ "$ID" = "None" ] || [ -z "$ID" ]; then
+            echo "No running ${{ vars.PROJECT_NAME }}-verify instance found -- has the verify EC2 host been created?"
+            exit 1
+          fi
+          echo "id=$ID" >> "$GITHUB_OUTPUT"
+
+      - name: Pull the latest image and restart the container via SSM (public package, no docker login required)
+        env:
+          IMAGE: ghcr.io/${{ vars.GHCR_OWNER }}/${{ vars.SERVICE_NAME }}:latest
+        run: |
+          CMD_ID=$(aws ssm send-command \
+            --instance-ids "${{ steps.instance.outputs.id }}" \
+            --document-name "AWS-RunShellScript" \
+            --parameters commands="[
+              \"docker pull ${IMAGE}\",
+              \"docker stop ${{ vars.SERVICE_NAME }} || true\",
+              \"docker rm ${{ vars.SERVICE_NAME }} || true\",
+              \"docker run -d --name ${{ vars.SERVICE_NAME }} -p 8080:8080 --restart unless-stopped ${IMAGE}\"
+            ]" \
+            --query "Command.CommandId" --output text)
+          for i in $(seq 1 20); do
+            sleep 5
+            STATUS=$(aws ssm get-command-invocation --command-id "$CMD_ID" \
+              --instance-id "${{ steps.instance.outputs.id }}" \
+              --query "Status" --output text 2>/dev/null || echo "Pending")
+            echo "poll $i, status: $STATUS"
+            [ "$STATUS" = "Success" ] && exit 0
+            [ "$STATUS" = "Failed" ] && { echo "Check AWS Console -> Systems Manager -> Run Command for details"; exit 1; }
+          done
+          exit 1

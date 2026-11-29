@@ -1,0 +1,50 @@
+# Cross-cutting ignores; each subproject also keeps its own .gitignore
+# for stack-specific build/dependency artifacts.
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+
+# Local secrets / environment files
+.env
+.env.*
+!.env.example
+
+# Terraform state, plans, generated variables, and local credentials
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars.json
+workflow.auto.tfvars.json
+
+# Local tool settings (machine-specific, not part of the project)
+.claude/
+
+# Local credentials, cluster access and generated diagnostics
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+credentials.json
+kubeconfig
+kubeconfig.*
+.kube/
+.aws/
+plan.txt
+tfplan
+tf-target-args.txt
+*.dump
+*.backup
+dump.sql
+backups/
+# Keep application migration SQL and example configuration tracked.
+
+# Internal audit notes
+SECURITY-SCAN-REPORT.md

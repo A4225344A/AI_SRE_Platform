@@ -1,0 +1,14 @@
+**/bin/
+**/obj/
+**/.vs/
+**/.vscode/
+.git/
+.github/
+src/PlatformService.Tests/
+*.md
+.env
+.env.*
+**/.env
+**/.env.*
+**/*.pem
+**/*.key

@@ -1,0 +1,35 @@
+name: platform-infra Terraform Destroy (nightly)
+on:
+  # schedule:
+  #  - cron: "0 15 * * *"   # UTC 15:00 = 23:00 Taiwan time
+  workflow_dispatch: {}
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  TF_VAR_alert_email: ${{ vars.ALERT_EMAIL }}
+
+defaults:
+  run:
+    working-directory: platform-infra
+
+jobs:
+  destroy:
+    if: vars.EXPERIMENTAL_DEPLOYMENT_ENABLED == 'true' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.GHA_APPLY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: hashicorp/setup-terraform@v3
+      - run: terraform init
+      - run: |
+          terraform destroy -auto-approve \
+            -target=module.infra.aws_instance.control \
+            -target=module.infra.aws_autoscaling_group.worker \
+            -target=module.infra.aws_launch_template.worker \
+            -target=module.infra.aws_eip.control

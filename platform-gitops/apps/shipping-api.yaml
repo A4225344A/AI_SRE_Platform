@@ -1,0 +1,61 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shipping-api
+spec:
+  selector: {matchLabels: {app: shipping-api}}
+  template:
+    metadata:
+      labels: {app: shipping-api, tier: app}
+    spec:
+      terminationGracePeriodSeconds: 20
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app: shipping-api}
+      containers:
+        - name: shipping-api
+          image: ghcr.io/your-org/platform-service:replace-with-your-image-tag
+          ports: [{containerPort: 8080}]
+          env:
+            - name: SERVICE_NAME
+              value: "shipping-api"
+          resources:
+            requests: {cpu: "100m", memory: "128Mi"}
+            limits: {memory: "256Mi"}
+          startupProbe: {httpGet: {path: /healthz, port: 8080}, failureThreshold: 10, periodSeconds: 3}
+          livenessProbe: {httpGet: {path: /healthz, port: 8080}, periodSeconds: 10}
+          readinessProbe: {httpGet: {path: /ready, port: 8080}, periodSeconds: 5}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shipping-api
+  labels: {app: shipping-api, tier: app}
+spec:
+  selector: {app: shipping-api}
+  ports: [{name: http, port: 80, targetPort: 8080}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shipping-route
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: platform-gateway
+  rules:
+    - matches: [{path: {type: PathPrefix, value: /shipping}}]
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path: {type: ReplacePrefixMatch, replacePrefixMatch: /WeatherForecast}
+      backendRefs:
+        - group: ""
+          kind: Service
+          name: shipping-api
+          port: 80
+          weight: 1

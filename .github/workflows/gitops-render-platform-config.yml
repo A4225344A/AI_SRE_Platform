@@ -1,0 +1,32 @@
+name: platform-gitops Validate platform-config template
+
+# Validate the ConfigMap template without rendering environment values into Git.
+# Deploy the rendered ConfigMap through a protected deployment channel or secret manager.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["platform-gitops/apps/platform-config.yaml.tmpl"]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: platform-gitops
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate ConfigMap template
+        run: |
+          set -euo pipefail
+          test -f apps/platform-config.yaml.tmpl
+          grep -q '\${PGHOST}' apps/platform-config.yaml.tmpl
+          grep -q '\${ALERT_EMAIL}' apps/platform-config.yaml.tmpl
+          grep -q '\${SNS_TOPIC_ARN}' apps/platform-config.yaml.tmpl
+          grep -q '\${ENGOPS_UI_URL}' apps/platform-config.yaml.tmpl

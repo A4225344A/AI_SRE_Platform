@@ -1,0 +1,59 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: postgres-exporter }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: postgres-exporter } }
+  template:
+    metadata: { labels: { app: postgres-exporter } }
+    spec:
+      containers:
+        - name: exporter
+          image: quay.io/prometheuscommunity/postgres-exporter:v0.20.1   # pin to a digest after the first deploy for reproducibility
+          env:
+            - name: PGHOST
+              valueFrom:
+                configMapKeyRef: { name: platform-config, key: PGHOST }
+            - name: DATA_SOURCE_USER
+              value: "postgres"
+            - name: DATA_SOURCE_PASS
+              valueFrom:
+                secretKeyRef: { name: platform-secrets, key: postgres-password }
+          # DATA_SOURCE_URI can't be composed via a valueFrom string concatenation, so it's
+          # built from PGHOST in a shell command instead -- this avoids hardcoding a second
+          # copy of the RDS endpoint; platform-config remains the single source of truth.
+          # RDS PostgreSQL 15+ requires SSL by default, so sslmode is set to require
+          # (not disable, as it was when the database was self-hosted).
+          command: ["/bin/sh", "-c"]
+          args:
+            - export DATA_SOURCE_URI="${PGHOST}:5432/postgres?sslmode=require"; exec /bin/postgres_exporter
+          ports: [{ containerPort: 9187, name: http }]
+          resources:
+            requests: { memory: "64Mi", cpu: "50m" }
+            limits:   { memory: "128Mi" }
+          readinessProbe:
+            httpGet: { path: /metrics, port: 9187 }
+            initialDelaySeconds: 10
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-exporter
+  labels: { app: postgres-exporter }   # exposes the Service metadata label used by the ServiceMonitor selector below
+spec:
+  selector: { app: postgres-exporter }
+  ports: [{ name: http, port: 9187 }]
+---
+# Dedicated ServiceMonitor; doesn't reuse the generic tier: app selector from
+# servicemonitor.yaml -- this Service intentionally omits tier: app (same rationale as ai-agent.yaml).
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: postgres-exporter
+  namespace: monitoring
+  labels: { release: kps }
+spec:
+  namespaceSelector: { matchNames: ["default"] }
+  selector: { matchLabels: { app: postgres-exporter } }
+  endpoints: [{ port: http, interval: 30s }]

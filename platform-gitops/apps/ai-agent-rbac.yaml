@@ -1,0 +1,45 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: ai-agent, namespace: default }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: ai-agent, namespace: default }
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "events", "services"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets"]
+    verbs: ["get", "list"]
+  # 2026-09-01: patch was deliberately removed during a security-hardening pass -- even if
+  # REQUIRE_HUMAN_APPROVAL or the application logic is bypassed, this RBAC layer still makes
+  # it impossible for ai-agent to write to a Deployment.
+  # 2026-09-04: a security review briefly flagged this as an oversight and re-added patch;
+  # confirmed this was intentional and reverted to the original design.
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: ai-agent, namespace: default }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: ai-agent }
+subjects: [{ kind: ServiceAccount, name: ai-agent, namespace: default }]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: ai-agent-monitoring-reader, namespace: monitoring }
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "events"]
+    verbs: ["get", "list"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: ai-agent-monitoring-reader, namespace: monitoring }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: ai-agent-monitoring-reader }
+subjects: [{ kind: ServiceAccount, name: ai-agent, namespace: default }]

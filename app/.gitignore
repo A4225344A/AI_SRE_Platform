@@ -1,0 +1,16 @@
+# .NET build output
+bin/
+obj/
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.user
+
+# secrets / local env
+.env
+.env.*
+
+# logs
+*.log

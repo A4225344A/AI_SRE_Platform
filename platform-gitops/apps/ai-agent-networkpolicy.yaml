@@ -1,0 +1,29 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-agent-ingress
+  namespace: default
+spec:
+  podSelector:
+    matchLabels:
+      app: ai-agent
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 8080
+    # Allows engops-api to forward /incidents/{id}/ask (read-only incident Q&A) requests;
+    # both run in the default namespace, so the podSelector targets engops-api specifically
+    # instead of opening up the whole namespace.
+    - from:
+        - podSelector:
+            matchLabels:
+              app: engops-api
+      ports:
+        - protocol: TCP
+          port: 8080
