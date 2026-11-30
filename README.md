@@ -6,11 +6,11 @@ An AWS and Kubernetes platform engineering lab that turns monitoring alerts into
 
 ![Incident details showing the AI recommendation and investigation timeline](docs/img/incident-ai-assessment.png)
 
-*Incident detail view ? synthetic data, read-only configuration.*
+*Incident detail view: synthetic data, read-only configuration.*
 
-The screenshot shows diagnostic evidence, a recommended restart, and suggested operator commands. Recommendations are not executed by the UI. The ?Live data? badge identifies the API-backed view; it does not mean the data is from production.
+The screenshot shows diagnostic evidence, a recommended restart, and suggested operator commands. Recommendations are not executed by the UI. The "Live data" badge identifies the API-backed view; it does not mean the data is from production.
 
-**What ?Auto-remediate: Yes? means:** this is the service's `auto_remediate` policy flag recorded at triage, not proof of an executed action or permission to write to Kubernetes. The default `REQUIRE_HUMAN_APPROVAL=true` guard downgrades remediation to notification, and the checked-in RBAC grants only `get` and `list`. A recommended restart still requires an authorized operator; the backend approval endpoints are not wired to agent execution.
+**What "Auto-remediate: Yes" means:** this is the service's `auto_remediate` policy flag recorded at triage, not proof of an executed action or permission to write to Kubernetes. The default `REQUIRE_HUMAN_APPROVAL=true` guard downgrades remediation to notification, and the checked-in RBAC grants only `get` and `list`. A recommended restart still requires an authorized operator; the backend approval endpoints are not wired to agent execution.
 
 ## Quick Facts
 

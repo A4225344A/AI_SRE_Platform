@@ -1,13 +1,8 @@
 name: platform-agent Sync requirements.lock
 
-# Manually triggered: regenerates requirements.lock in a Linux + Python 3.11
-# environment matching the Dockerfile/CI exactly, then commits the result
-# back automatically. Local dev machines are often Windows, where running
-# pip-compile would resolve Windows-only dependencies (colorama, tzdata) and
-# miss Linux-only ones (uvloop) -- the two environments inherently produce
-# different lock files. After changing requirements.in (upgrading or adding
-# a dependency), run this workflow instead of regenerating the lock file
-# locally.
+# Manual-only: regenerate the agent lock on Linux with Python 3.11,
+# matching the agent Dockerfile and CI. Resolve platform-specific dependencies
+# here instead of generating a Windows lock, then commit the updated hashes.
 
 on:
   workflow_dispatch:
