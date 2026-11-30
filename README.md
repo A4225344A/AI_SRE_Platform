@@ -4,19 +4,13 @@ An AWS and Kubernetes platform engineering lab that turns monitoring alerts into
 
 ## Demo
 
-```mermaid
-flowchart LR
-  Alert[Alert received] --> Evidence[Collect diagnostic evidence]
-  Evidence --> Mask[Mask sensitive data]
-  Mask --> Diagnosis[Model recommends an action]
-  Diagnosis --> Guard[Human-approval guard]
-  Guard --> Notify[Downgrade to notification]
-  Notify --> Timeline[Record incident timeline]
-```
+![Incident details showing the AI recommendation and investigation timeline](docs/img/incident-ai-assessment.png)
 
-*Flow preview: alert → diagnosis → notification under the default read-only configuration. This diagram illustrates the code path; it is not a captured demo run.*
+*Incident detail view ? synthetic data, read-only configuration.*
 
-Incident-detail screenshot and a three-minute demo video are not yet included.
+The screenshot shows diagnostic evidence, a recommended restart, and suggested operator commands. Recommendations are not executed by the UI. The ?Live data? badge identifies the API-backed view; it does not mean the data is from production.
+
+**What ?Auto-remediate: Yes? means:** this is the service's `auto_remediate` policy flag recorded at triage, not proof of an executed action or permission to write to Kubernetes. The default `REQUIRE_HUMAN_APPROVAL=true` guard downgrades remediation to notification, and the checked-in RBAC grants only `get` and `list`. A recommended restart still requires an authorized operator; the backend approval endpoints are not wired to agent execution.
 
 ## Quick Facts
 
@@ -133,3 +127,7 @@ Add `--report` to persist evaluation results to a configured PostgreSQL instance
 A solo-built project exploring how AI can assist on-call engineers without being trusted with write access.
 The scope covers platform design, infrastructure, backend, UI, and the incident-response agent.
 This is an engineering lab, not a production-tested platform.
+
+## License
+
+[MIT](LICENSE). Existing component copyright notices, including [app/LICENSE](app/LICENSE), are preserved. Third-party dependencies retain their own licenses.

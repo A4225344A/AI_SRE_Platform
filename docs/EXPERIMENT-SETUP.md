@@ -1,4 +1,4 @@
-﻿# Manual Lab Setup
+# Manual Lab Setup
 
 The platform currently requires manual integration and has not been validated end to end in a fresh AWS account. The sequence below describes the prerequisites and configuration order for readers familiar with Terraform, AWS, and Kubernetes.
 
@@ -13,8 +13,8 @@ The platform currently requires manual integration and has not been validated en
 9. **Enable deployment last.** Configure the workflow Variables and Secrets in the private deployment repository. Review AWS role scopes, branch protection, and the `production` environment. Set `EXPERIMENTAL_DEPLOYMENT_ENABLED=true`, then manually run cloud workflows from `main`. Image publishing is separately controlled by `EXPERIMENTAL_PUBLISH_ENABLED=true`. Leaving the switches unset disables those operations while allowing tests and builds to run. Manual plan and apply output may contain environment details; keep it private.
 10. **Validate and clean up.** Check health endpoints, database connectivity, alert ingestion, model calls, human-approval guards, and permission-denial behavior. The existing destroy workflow targets only some compute resources; it does not remove all resources that continue to incur charges, such as RDS. Review the actual destruction plan and data-retention requirements before cleanup.
 
-GHCR publishing can run on pushes to `main` or version tags and update GitOps manifests. The ECR backup path requires both switches to be enabled and a manual run of the app Docker Publish workflow from `main`. Leave both switches unset in the public showcase repository.
+All workflows are manual-only. A manually dispatched GHCR publishing workflow can update GitOps manifests when publishing is enabled. The ECR backup path requires both switches to be enabled and a manual run of the app Docker Publish workflow from `main`. Leave both switches unset in the public showcase repository.
 
 Bootstrap command tracing is disabled. A restrictive umask is applied when writing new logs, without changing the file-permission defaults of child installers. Existing log permissions and contents are not repaired automatically. The initial Argo CD password is written to a randomly named temporary file with restricted permissions; delete it after use. If you have deployed an earlier version, separately inspect old bootstrap and cloud-init logs for exposed tokens.
 
-A public showcase needs only source code and example configuration; deployment switches can remain disabled. A production product, a reproducible one-command lab, or project-wide open-source licensing requires additional work.
+A public showcase needs only source code and example configuration; deployment switches can remain disabled. A production product or a reproducible one-command lab requires additional work. Project source is licensed under the root MIT LICENSE; dependencies retain their own licenses.
