@@ -1,11 +1,10 @@
 name: app CI
 
 on:
-  pull_request:
-    paths: ["app/**"]
-  push:
-    branches: [main]
-    paths: ["app/**"]
+  # Automatic CI is disabled for this public showcase repository.
+  # Pushes, tags, and pull requests do not start this workflow.
+  # Run manually from the Actions tab when validation is needed.
+  workflow_dispatch:
 
 permissions:
   contents: read

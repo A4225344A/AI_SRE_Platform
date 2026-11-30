@@ -1,12 +1,10 @@
 name: platform-ui Deploy EngOps UI
 
 on:
+  # Automatic CI is disabled for this public showcase repository.
+  # Pushes, tags, and pull requests do not start this workflow.
+  # Run manually from the Actions tab when validation is needed.
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: ["platform-ui/**"]
-  pull_request:
-    paths: ["platform-ui/**"]
 
 permissions:
   contents: read

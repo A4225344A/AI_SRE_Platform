@@ -1,13 +1,10 @@
 name: platform-agent CI/CD
 
 on:
+  # Automatic CI is disabled for this public showcase repository.
+  # Pushes, tags, and pull requests do not start this workflow.
+  # Run manually from the Actions tab when validation is needed.
   workflow_dispatch:
-  push:
-    branches: [main]
-    tags: ["v*"]
-    paths: ["platform-agent/**"]
-  pull_request:
-    paths: ["platform-agent/**"]
 
 permissions:
   contents: read

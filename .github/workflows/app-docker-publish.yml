@@ -16,11 +16,10 @@ name: app Docker Publish
 # in-place instead.
 
 on:
+  # Automatic CI is disabled for this public showcase repository.
+  # Pushes, tags, and pull requests do not start this workflow.
+  # Run manually from the Actions tab when validation is needed.
   workflow_dispatch:
-  push:
-    branches: [main]
-    tags: ["v*.*.*"]
-    paths: ["app/**"]
 
 permissions:
   contents: write
