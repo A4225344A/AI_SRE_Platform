@@ -1,67 +1,37 @@
-# platform-agent
+# Incident Response Agent
 
-[English](README.md) | [繁體中文](README.zh-TW.md)
-
-> Architecture experiment requiring manual configuration. Read the [project overview](../README.md) and [setup constraints](../docs/EXPERIMENT-SETUP.md) first. Cloud operations and image publishing are disabled by default.
-
-Independent remediation agent for the platform control plane.
-
-This repository owns the agent code that receives monitoring signals, enriches
-diagnostics, calls LLM tooling, and eventually performs or recommends
-remediation actions.
-
-The original runbook mentions `~/agent-src/` as an execution location. Treat
-that as a deployment target only. Source code should live here and be deployed
-from version control.
+Receives Alertmanager webhooks, stores work in PostgreSQL, and records diagnostic evidence and policy decisions. Kubernetes access is read-only in the checked-in deployment.
 
 ## Layout
 
-```text
-Dockerfile
-requirements.in
-requirements.lock
-src/
-  agent.py
-  genai_semconv.py
-```
+| Module | Responsibility |
+| --- | --- |
+| `src/agent/app.py` | Flask routes and stored-incident Q&A |
+| `src/agent/config.py` | Environment settings, loaded before clients are created |
+| `src/agent/clients.py`, `telemetry.py` | Kubernetes, SNS, and telemetry initialization |
+| `src/agent/db.py`, `queue.py` | Incident records, rate limits, and alert jobs |
+| `src/agent/sanitize.py`, `prom.py` | Evidence redaction and monitoring queries |
+| `src/agent/k8s.py` | Kubernetes reads, action handling, and rollout verification |
+| `src/agent/llm.py`, `notify.py` | Model calls, retrieval, and notifications |
+| `src/agent/diagnose.py` | Prompt construction, guards, and diagnosis stages |
 
-`requirements.lock` is generated from `requirements.in` with hash pinning in a
-Python 3.11 environment that matches the Docker image.
+`python -m agent` starts the server and queue worker from `src/`. Importing the package alone starts neither. Set environment variables before importing runtime modules; required settings and client initialization remain at process startup.
 
-## Current Scope
+## Checks
 
-- `agent.py` receives Alertmanager webhooks and processes queued alerts.
-- `genai_semconv.py` isolates unstable OpenTelemetry GenAI attribute names.
-- `Dockerfile` builds the deployable agent image from `src/`.
-
-## Safety Controls
-
-- `/alert` requires `Authorization: Bearer $ALERT_WEBHOOK_TOKEN`.
-- `REQUIRE_HUMAN_APPROVAL` defaults to `true`, so model-selected remediation is
-  downgraded to notification unless an explicit approval path is added.
-- Kubernetes resource names are protected during sanitization so Pod,
-  Deployment, and Service names are not masked as PII.
-
-## Generate Lock File
+Install the locked runtime dependencies in Linux with Python 3.11, matching the Dockerfile. Install `pytest==9.1.1` for development, then run from this directory:
 
 ```bash
-python -m pip install --upgrade pip-tools==7.6.1 pip-audit==2.10.1
-pip-compile --generate-hashes --output-file requirements.lock requirements.in
-python -m pip install --require-hashes -r requirements.lock
-python -m pip check
-pip-audit -r requirements.lock
+python -m pytest
+python eval_judge.py --replay
 ```
 
-## Run Locally
+Tests use a shared environment fixture and mocked services. Replay supplies fixed raw model responses to the real parser and policy guards, including a response targeting another service. It blocks network/database calls and is not a model-quality benchmark.
 
-The agent expects Kubernetes, Postgres, Prometheus, Presidio, LiteLLM, and OTel
-endpoints through environment variables. In normal use it should run in the
-cluster with the GitOps manifest from the runbook.
+For a live model evaluation, run `python eval_judge.py` with the required service configuration. `--report` stores live evaluation results in PostgreSQL; it cannot be combined with `--replay`.
 
-For a local syntax check:
+## Dependencies and deployment
 
-```bash
-python -m py_compile src/agent.py src/genai_semconv.py
-python scripts/smoke_import.py
-python scripts/test_sanitize_resources.py
-```
+Change `requirements.in`, then manually run [Sync requirements.lock](../.github/workflows/agent-sync-requirements-lock.yml). This resolves and hashes dependencies on Linux/Python 3.11; do not regenerate the production lock on Windows.
+
+Read the [setup guide](../docs/EXPERIMENT-SETUP.md) before deployment. `/alert` and incident Q&A use separate bearer tokens. `REQUIRE_HUMAN_APPROVAL=true` downgrades actions to notification, and the Kubernetes Role independently denies writes. The approval API is not connected to an execution path.

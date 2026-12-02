@@ -18,9 +18,7 @@ py -m venv .venv
 
 `requirements.lock` is a hash-pinned lock file generated from `requirements.in` via pip-tools; change dependency versions in `requirements.in`.
 
-**Do not regenerate this file locally (especially on Windows).** The `Dockerfile`/CI run on Linux + Python 3.12, and pip-compile resolves dependencies for whatever machine it runs on -- on Windows it would additionally resolve Windows-only packages (`colorama`, `tzdata`) and miss the Linux-only `uvloop`. The resulting lock file would pass every local test, only to break when CI re-resolves and compares it, in a way that's hard to trace back to "different operating system."
-
-After changing a dependency, push the change and manually trigger the root `.github/workflows/backend-sync-requirements-lock.yml` (Actions tab -> platform-backend Sync requirements.lock -> Run workflow) -- it regenerates the lock file in a Linux + Python 3.12 environment matching the `Dockerfile` exactly and commits the result back automatically.
+Regenerate the lock with the manual [Linux/Python 3.12 workflow](../.github/workflows/backend-sync-requirements-lock.yml). Windows resolves a different dependency set, including platform-specific packages, so a local lock may fail in the container.
 
 ```powershell
 py -m venv .venv

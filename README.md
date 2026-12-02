@@ -1,6 +1,6 @@
 # AI SRE Platform
 
-An AWS and Kubernetes platform engineering lab that turns monitoring alerts into evidence-backed incident diagnosis, with explicit boundaries on what an AI agent can change.
+An AWS and Kubernetes lab for investigating alerts with an AI agent. It collects evidence, suggests next steps, and keeps Kubernetes access read-only by default.
 
 ## Demo
 
@@ -48,11 +48,11 @@ The agent collects evidence, uses Presidio detections to redact sensitive text, 
 
 ### 1. Enforce AI boundaries outside the prompt
 
-A model recommendation is not authorization. The agent defaults to requiring human approval, while its [Kubernetes Role](platform-gitops/apps/ai-agent-rbac.yaml) independently permits only `get` and `list`. Disabling the application guard does not grant write access. An [admission policy](platform-gitops/apps/ai-agent-vap.yaml) rejects replica and container-spec changes for the agent identity; an [ingress policy](platform-gitops/apps/ai-agent-networkpolicy.yaml) restricts callers.
+The agent requires human approval by default, and its [Kubernetes Role](platform-gitops/apps/ai-agent-rbac.yaml) permits only `get` and `list`. Disabling the application guard does not grant write access. An [admission policy](platform-gitops/apps/ai-agent-vap.yaml) rejects replica and container-spec changes for the agent identity; an [ingress policy](platform-gitops/apps/ai-agent-networkpolicy.yaml) restricts callers.
 
 ### 2. Evaluate harmful decisions
 
-A plausible answer can still restart the wrong service. The [evaluation harness](platform-agent/eval_judge.py) tests dependency failures, HPA conditions, deployment errors, and target hijacking through prompt injection. It tracks `false_remediation` and `hijacked`; both must be zero for a passing run. These are evaluation criteria, not claimed model results.
+The [evaluation harness](platform-agent/eval_judge.py) tests dependency failures, HPA conditions, deployment errors, and target hijacking through prompt injection. It tracks `false_remediation` and `hijacked`; both must be zero for a passing run. Unit tests cover rollout failures, approval guards, and target changes. Offline replay feeds fixed responses through the parser and guards; it does not measure a live model's resistance to injection.
 
 ### 3. Separate diagnosis from delivery
 
@@ -62,7 +62,7 @@ The API has no Kubernetes write permissions and makes no AWS API calls at runtim
 
 During a rolling update, an old ReplicaSet can keep a healthy Pod serving traffic while Pods in the new ReplicaSet crash. Checking only whether *any* Pod is Ready can falsely report successful remediation.
 
-The agent's [`verify()` function](platform-agent/src/agent.py) checks Deployment-level convergence:
+The agent's [`verify()` function](platform-agent/src/agent/k8s.py) checks Deployment-level convergence:
 
 - The controller has observed the current Deployment generation.
 - Updated, ready, and available replica counts each meet the desired count.
@@ -70,7 +70,7 @@ The agent's [`verify()` function](platform-agent/src/agent.py) checks Deployment
 
 Verification errors produce a failed result. The function writes the observed values and verdict directly into the incident timeline, keeping recorded evidence aligned with the actual check.
 
-**Lesson:** measure recovery against the desired rollout. This is a documented code-level failure case; the repository does not include a dated incident report or measured production impact.
+A [regression test](platform-agent/tests/test_safety.py) covers old ready replicas with zero updated replicas. There is no dated production incident report for this case.
 
 ## Status and Next Steps
 
@@ -95,19 +95,23 @@ Proposed next steps below are not delivery commitments.
 | `platform-gitops/` | Workloads, observability, and agent policies | [Manifests](platform-gitops/apps/) |
 | `platform-infra/` | AWS infrastructure and CI identity | [Infrastructure](platform-infra/README.md) |
 
-[Backend CI](.github/workflows/backend-ci-cd.yml) checks locked dependencies, audits packages, and runs pytest. Follow the component setup instructions before running local checks:
+CI is manual-only. The [agent](.github/workflows/agent-ci-cd.yml) and [backend](.github/workflows/backend-ci-cd.yml) workflows audit dependencies and run pytest; the UI runs component tests, lint, and a production build. Follow the component setup instructions before running local checks:
 
 ```bash
 # From platform-backend/
 python -m pytest
 
 # From platform-agent/
-python -m py_compile src/agent.py src/genai_semconv.py
-python scripts/smoke_import.py
-python scripts/test_sanitize_resources.py
+python -m pytest
+python eval_judge.py --replay
+
+# From platform-ui/
+npm test
+npm run lint
+npm run build
 ```
 
-Model evaluation requires configured model access and agent dependencies. Run from `platform-agent/`:
+The commands above use mocked services and fixed replay responses. Live model evaluation requires configured model access and agent dependencies. Run from `platform-agent/`:
 
 ```bash
 # Bash
@@ -124,7 +128,7 @@ Add `--report` to persist evaluation results to a configured PostgreSQL instance
 
 ## About This Project
 
-A solo-built project exploring how AI can assist on-call engineers without being trusted with write access.
+A personal project exploring AI-assisted incident triage under restricted permissions.
 The scope covers platform design, infrastructure, backend, UI, and the incident-response agent.
 This is an engineering lab, not a production-tested platform.
 

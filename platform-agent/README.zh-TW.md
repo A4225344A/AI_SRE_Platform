@@ -43,9 +43,9 @@ platform-agent/
 以下指令在 `platform-agent/` 目錄及已安裝依賴的 Python 環境執行：
 
 ```bash
-python -m py_compile src/agent.py src/genai_semconv.py
+python -m py_compile src/agent/app.py src/agent/genai_semconv.py
 python scripts/smoke_import.py
-python scripts/test_sanitize_resources.py
+python -m pytest
 ```
 
 這些是語法、匯入與特定行為檢查，不代表已驗證完整叢集部署。

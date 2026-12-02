@@ -823,7 +823,7 @@ async def ask_incident_data(incident_id: int, question: str) -> dict[str, Any]:
     return response.json()
 
 
-# Deliberately GET rather than POST: CloudFront only allows GET/HEAD/OPTIONS
+# Use GET: CloudFront only allows GET/HEAD/OPTIONS
 # on /api/* (see the main design doc, sections 6.7/12); POST would be
 # rejected with a native 403 at the CloudFront edge before ever reaching
 # this API.
