@@ -49,6 +49,9 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      - name: Component tests
+        run: npm test
+
       - name: Build
         run: npm run build
 

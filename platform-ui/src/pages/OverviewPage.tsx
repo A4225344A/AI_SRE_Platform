@@ -25,6 +25,7 @@ import { CheckCircle2 } from 'lucide-react'
 import { Clock3 } from 'lucide-react'
 import { useState } from 'react'
 
+// TODO: MTTR trend needs a backend endpoint.
 export function OverviewPage({ labels, navigate, operatorName, windowHours, setWindowHours }: { labels: Labeler; navigate: (href: string) => void; operatorName: string; windowHours: number; setWindowHours: (value: number) => void }) {
   const state = useApiResource(`/api/v1/overview?window_hours=${windowHours}`, sampleOverview, 'sources.overview')
   const scorecardState = useApiResource('/api/v1/scorecards/selfheal-readiness/latest', sampleScorecardLatest, 'sources.scorecard')

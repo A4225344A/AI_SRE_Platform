@@ -11,15 +11,14 @@ export function IncidentAskBox({ labels, incidentId }: { labels: Labeler; incide
   const [state, setState] = useState<'idle' | 'pending' | 'error'>('idle')
   const [error, setError] = useState('')
 
-  // Only answers from this incident's stored record — the ai-agent backend has no tool-calling capability here,
-  // so this isn't a general chatbot; it can't answer questions about other incidents or live system state.
+  // Questions use stored incident evidence only.
   const ask = async () => {
     const trimmed = question.trim()
     if (!trimmed || state === 'pending') return
     setState('pending')
     setError('')
     try {
-      // Deliberately uses GET: CloudFront's /api/* only allows GET/HEAD/OPTIONS, so POST would be rejected with a native 403 at the edge.
+      // CloudFront allows GET/HEAD/OPTIONS on /api/*; POST would be rejected.
       const response = await fetch(`/api/v1/incidents/${incidentId}/ask?question=${encodeURIComponent(trimmed)}`)
       if (!response.ok) {
         const detail = await response.text().catch(() => '')
