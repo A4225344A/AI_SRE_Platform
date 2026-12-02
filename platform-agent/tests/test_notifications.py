@@ -1,34 +1,14 @@
 """Regression tests for SNS notification email content."""
 
-import os
-import sys
 import unittest
 from unittest.mock import patch
 
 
-ENV_DEFAULTS = {
-    "LITELLM_URL": "http://localhost:4000",
-    "LITELLM_MASTER_KEY": "dummy",
-    "PRESIDIO_URL": "http://localhost:3000",
-    "PROM_URL": "http://localhost:9090",
-    "PGPASSWORD": "dummy",
-    "ALERT_EMAIL": "ops@example.com",
-    "SNS_ALERT_TOPIC_ARN": "arn:aws:sns:ap-northeast-1:000000000000:dummy-topic",
-    "ALERT_WEBHOOK_TOKEN": "dummy-alert-token",
-    "AWS_REGION": "ap-northeast-1",
-    "ENGOPS_UI_URL": "https://engops.example.com",
-    "REQUIRE_HUMAN_APPROVAL": "true",
-    "SKIP_K8S_CONFIG": "true",
-    "OTEL_EXPORTER_OTLP_ENDPOINT": "http://localhost:4318",
-    "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": "http://localhost:4318/v1/logs",
-}
 
 
 class NotificationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        os.environ.update({key: os.environ.get(key, value) for key, value in ENV_DEFAULTS.items()})
-        sys.path.insert(0, "src")
         global agent
         import agent
 
