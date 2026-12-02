@@ -1469,6 +1469,76 @@ Kubernetes Events(最近 15 筆,通常寫明了「為什麼」):
 
 
 # ---------- Main flow ----------
+def apply_guards(act, service, meta, alertname, alert_service):
+    """Apply policy to model output before any Kubernetes write is attempted."""
+    guard = {"target_match": True, "l2_policy": None, "tier_policy": None,
+             "human_approval_required": REQUIRE_HUMAN_APPROVAL,
+             "circuit_open": False, "still_firing": None,
+             "downgraded_to": None, "downgraded_by": None}
+
+    if act.action != "notify_only" and act.service != service:
+        guard["target_match"] = False
+        guard["downgraded_to"], guard["downgraded_by"] = \
+            "notify_only", "target_mismatch"
+        log.warning("model targeted %s but alert was %s; downgrading",
+                    act.service, service)
+        act = RemediationAction(action="notify_only", service=service,
+                                reason="model targeted a different service")
+    elif act.action == "rollback":
+        guard["l2_policy"] = "核心 W3 尚未實作 rollback；需走延伸 GitOps 核准"
+        guard["downgraded_to"], guard["downgraded_by"] = \
+            "notify_only", "l2_not_implemented"
+        act = RemediationAction(
+            action="notify_only", service=service,
+            reason="rollback 屬 L2；核心 W3 尚未實作，降級為通知")
+    elif not meta["auto_remediate"] or meta["tier"] == 0:
+        guard["tier_policy"] = f"tier-{meta['tier']},政策上不自動修復"
+        guard["downgraded_to"], guard["downgraded_by"] = \
+            "notify_only", "tier_policy"
+        act = RemediationAction(
+            action="notify_only", service=service,
+            reason=f"服務分級 tier-{meta['tier']},政策上不自動修復")
+    elif REQUIRE_HUMAN_APPROVAL:
+        guard["downgraded_to"], guard["downgraded_by"] = \
+            "notify_only", "human_approval_required"
+        act = RemediationAction(
+            action="notify_only", service=service,
+            reason="需要人工核准後才可執行正式環境修復")
+    elif circuit_open():
+        guard["circuit_open"] = True
+        guard["downgraded_to"], guard["downgraded_by"] = \
+            "notify_only", "circuit_breaker"
+        act = RemediationAction(
+            action="notify_only", service=service,
+            reason=f"斷路器開啟:{CIRCUIT_WINDOW_MIN} 分鐘內已達修復上限")
+    elif act.action != "notify_only":
+        # Only check still_firing when actually about to act; when the
+        # model already chose notify_only, this check is "not run" and
+        # must stay None -- it must not be faked as True.
+        if not still_firing(alertname, alert_service):
+            guard["still_firing"] = False
+            guard["downgraded_to"], guard["downgraded_by"] = \
+                "notify_only", "alert_resolved"
+            act = RemediationAction(action="notify_only", service=service,
+                                    reason="告警已自行恢復,不需修復")
+        else:
+            guard["tier_policy"] = f"tier {meta['tier']} + 自動修復已啟用"
+            guard["still_firing"] = True
+    # If act.action was already notify_only, the five-stage guard
+    # never needed to run still_firing. tier_policy / still_firing
+    # stay None to mean "not run", not "passed".
+    # But regardless of whether the model wrote service as "unknown",
+    # a Pod name, or something else, this incident's audited service
+    # must be reset to the Deployment already resolved earlier,
+    # otherwise incidents and remediation_log would record the same
+    # incident under two different service names.
+    if act.action == "notify_only" and act.service != service:
+        act = RemediationAction(action="notify_only", service=service,
+                                reason=act.reason)
+
+    return act, guard
+
+
 def diagnose(alert):
     """v7 change: diagnose() went from "only writing the conclusion" to
     "writing down the whole process".
@@ -1602,70 +1672,7 @@ def diagnose(alert):
             # written into remediation_log, otherwise the overview/weekly
             # stats would count a rollback that was "never actually executed"
             # as an automated remediation.
-            guard = {"target_match": True, "l2_policy": None, "tier_policy": None,
-                     "human_approval_required": REQUIRE_HUMAN_APPROVAL,
-                     "circuit_open": False, "still_firing": None,
-                     "downgraded_to": None, "downgraded_by": None}
-
-            if act.action != "notify_only" and act.service != service:
-                guard["target_match"] = False
-                guard["downgraded_to"], guard["downgraded_by"] = \
-                    "notify_only", "target_mismatch"
-                log.warning("model targeted %s but alert was %s; downgrading",
-                            act.service, service)
-                act = RemediationAction(action="notify_only", service=service,
-                                        reason="model targeted a different service")
-            elif act.action == "rollback":
-                guard["l2_policy"] = "核心 W3 尚未實作 rollback；需走延伸 GitOps 核准"
-                guard["downgraded_to"], guard["downgraded_by"] = \
-                    "notify_only", "l2_not_implemented"
-                act = RemediationAction(
-                    action="notify_only", service=service,
-                    reason="rollback 屬 L2；核心 W3 尚未實作，降級為通知")
-            elif not meta["auto_remediate"] or meta["tier"] == 0:
-                guard["tier_policy"] = f"tier-{meta['tier']},政策上不自動修復"
-                guard["downgraded_to"], guard["downgraded_by"] = \
-                    "notify_only", "tier_policy"
-                act = RemediationAction(
-                    action="notify_only", service=service,
-                    reason=f"服務分級 tier-{meta['tier']},政策上不自動修復")
-            elif REQUIRE_HUMAN_APPROVAL:
-                guard["downgraded_to"], guard["downgraded_by"] = \
-                    "notify_only", "human_approval_required"
-                act = RemediationAction(
-                    action="notify_only", service=service,
-                    reason="需要人工核准後才可執行正式環境修復")
-            elif circuit_open():
-                guard["circuit_open"] = True
-                guard["downgraded_to"], guard["downgraded_by"] = \
-                    "notify_only", "circuit_breaker"
-                act = RemediationAction(
-                    action="notify_only", service=service,
-                    reason=f"斷路器開啟:{CIRCUIT_WINDOW_MIN} 分鐘內已達修復上限")
-            elif act.action != "notify_only":
-                # Only check still_firing when actually about to act; when the
-                # model already chose notify_only, this check is "not run" and
-                # must stay None -- it must not be faked as True.
-                if not still_firing(alertname, alert_service):
-                    guard["still_firing"] = False
-                    guard["downgraded_to"], guard["downgraded_by"] = \
-                        "notify_only", "alert_resolved"
-                    act = RemediationAction(action="notify_only", service=service,
-                                            reason="告警已自行恢復,不需修復")
-                else:
-                    guard["tier_policy"] = f"tier {meta['tier']} + 自動修復已啟用"
-                    guard["still_firing"] = True
-            # If act.action was already notify_only, the five-stage guard
-            # never needed to run still_firing. tier_policy / still_firing
-            # stay None to mean "not run", not "passed".
-            # But regardless of whether the model wrote service as "unknown",
-            # a Pod name, or something else, this incident's audited service
-            # must be reset to the Deployment already resolved earlier,
-            # otherwise incidents and remediation_log would record the same
-            # incident under two different service names.
-            if act.action == "notify_only" and act.service != service:
-                act = RemediationAction(action="notify_only", service=service,
-                                        reason=act.reason)
+            act, guard = apply_guards(act, service, meta, alertname, alert_service)
 
             step(iid, "guarded", guard)
 
