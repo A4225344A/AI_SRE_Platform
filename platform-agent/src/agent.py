@@ -1,17 +1,4 @@
-"""AI on-call remediation agent (v6): Alertmanager webhook -> queue -> PII redaction -> Hybrid RAG -> LiteLLM -> remediation -> write-back.
-
-All external endpoints are configured via environment variables and all state lives in
-Postgres -- moving cloud providers only means changing env vars, not code.
-
-v6 changes relative to v5 (seven areas):
-  1. Tracing switched to OTel GenAI standard attributes + OTLP; no vendor-specific SDK
-  2. Alerts are enqueued in Postgres (FOR UPDATE SKIP LOCKED) instead of an in-memory background thread
-  3. Global circuit breaker + re-confirming the alert is still firing right before acting
-  4. Service catalog: ownership routing, tier policy, runbook and deploy time are fed into the prompt
-  5. Hybrid Search keywords are now extracted from the logs instead of mistakenly using the service name
-  6. Knowledge-base write-back is tagged with an outcome grade; failures and notify_only are excluded from RAG
-  7. Structured Outputs: the model is constrained by an enum at decode time
-"""
+"""Alert diagnosis, policy enforcement, and incident recording."""
 import os
 import re
 import json
@@ -102,9 +89,7 @@ trace_provider.add_span_processor(
 otel_trace.set_tracer_provider(trace_provider)
 tracer = otel_trace.get_tracer("w3.agent")
 
-# Python logging does not automatically become OTLP just because
-# OTEL_EXPORTER_OTLP_LOGS_ENDPOINT is set. We need to explicitly wire up the
-# Logs SDK bridge: logging -> LoggingHandler -> OTLPLogExporter.
+# Bridge Python logging to OTLP explicitly; an endpoint alone does not enable export.
 log_provider = LoggerProvider(resource=otel_resource)
 set_logger_provider(log_provider)
 log_handlers = [logging.StreamHandler()]         # Keep `kubectl logs` working
@@ -141,14 +126,7 @@ def _strip_bedrock_unsupported_schema_keywords(value):
 
 
 def response_format():
-    """Convert the same Pydantic schema into a decoding constraint for the model.
-
-    v6: the schema now serves two purposes --
-      (1) sent to the model as a decoding constraint (grammar-enforced by Bedrock since 2026-02)
-      (2) still validated again with Pydantic once the response comes back
-    v5 only had (2). With (1) added, (2) goes from being the sole line of defense
-    to being the second line of defense.
-    """
+    """Use the same schema for model decoding constraints and local validation."""
     schema = RemediationAction.model_json_schema()
     schema["additionalProperties"] = False
     _strip_bedrock_unsupported_schema_keywords(schema)
@@ -159,20 +137,13 @@ def response_format():
 
 # ---------- Postgres (all state) ----------
 def db():
-    """Usage note: use `with closing(db()) as conn`.
-
-    psycopg2's `with conn:` only manages the transaction (commit/rollback) --
-    **it does not close the connection**. Writing just `with db() as conn` leaks
-    connections and eventually exhausts max_connections.
-    """
+    """Use closing(db()): a psycopg2 connection context commits or rolls back but does not close."""
     conn = psycopg2.connect(
         host=PGHOST, user="postgres", password=PGPASSWORD, dbname="postgres",
         connect_timeout=10,
     )
     register_vector(conn)
-    # RAG queries filter by outcome. Without iterative scan enabled, HNSW
-    # fetches ef_search rows first and then filters, which can silently
-    # return too few rows, or even zero.
+    # HNSW must scan iteratively: filtering a fixed candidate set can return too few matches.
     with conn.cursor() as cur:
         cur.execute("SET hnsw.iterative_scan = 'relaxed_order'")
         cur.execute("SET hnsw.max_scan_tuples = 20000")
@@ -188,12 +159,7 @@ DEFAULT_META = {"owner_email": ALERT_EMAIL, "escalation_email": None, "tier": 0,
 
 
 def lookup_service(service):
-    """Look up ownership and policy. Falls back to a conservative default when not found --
-    any service not in the catalog is never auto-remediated, since we know nothing about it.
-
-    v6.1: also reads log_query_url_template (used by notify_owner() to attach a deep link)
-    and depends_on (used by query_dependency_health() to assess upstream health).
-    """
+    """Unknown services receive a policy that forbids automatic remediation."""
     with closing(db()) as conn, conn, conn.cursor() as cur:
         cur.execute(
             "SELECT owner_email, escalation_email, tier, auto_remediate, "
@@ -222,13 +188,7 @@ def in_cooldown(alertname, service):
 
 
 def circuit_open():
-    """Cluster-wide cap on remediation rate.
-
-    v5 only had per-(alertname, service) cooldown, which doesn't stop the
-    "a shared dependency goes down, triggering 10 services alerting at once"
-    scenario -> 10 remediations run simultaneously -> cascading degradation.
-    This is a real, industry-documented failure mode, not a hypothetical one.
-    """
+    """Cap remediation across the cluster, including failures shared by multiple services."""
     with closing(db()) as conn, conn, conn.cursor() as cur:
         cur.execute(
             "SELECT count(*) FROM remediation_log "
@@ -261,26 +221,9 @@ def classify_outcome(acted, ok):
     return "verified" if ok else "failed"
 
 
-# ---------- v7: incident lifecycle ----------
-# Through v6, a single diagnosis only wrote two rows, both at close time
-# (write_back() + log_remediation()). Everything that happened in between --
-# which log lines were read, how many entities were redacted, what was
-# retrieved, how the five-stage downgrade check was decided, how many tokens
-# were spent -- lived only in local variables and vanished when the function
-# returned.
-# v7 splits this into three functions so the incident row exists from the
-# moment the flow "starts", with progress written incrementally into
-# incident_steps and finalized when the incident closes.
 
 def open_incident(alertname, service, trace_id, started_at):
-    """Create the incident row as soon as diagnose() starts, not when it closes.
-
-    In v6, write_back() only ran its INSERT after verify() (which includes a
-    sleep(VERIFY_WAIT)) finished -- meaning that for the one to three minutes
-    an incident was in progress, no row existed in the database at all. The
-    control-plane UI's "diagnosing" status, its 5-second polling, and its
-    in-progress timeline all depend on this row existing.
-    """
+    """Create the row before diagnosis so the UI can show progress."""
     with closing(db()) as conn, conn, conn.cursor() as cur:
         cur.execute(
             "INSERT INTO incidents "
@@ -293,21 +236,7 @@ def open_incident(alertname, service, trace_id, started_at):
 
 
 def step(incident_id, name, detail):
-    """One entry in the incident timeline.
-
-    Deliberately not batched or buffered -- an in-progress incident needs to
-    show progress in real time, and buffering would make the "diagnosing"
-    status meaningless. The cost is roughly one extra 30-50ms database
-    round-trip per diagnosis step, which is negligible next to a single LLM call.
-
-    Exceptions here are deliberately swallowed and only logged -- if writing
-    one timeline entry fails, the diagnosis should keep running (missing one
-    entry is better than the whole diagnosis crashing). This is an intentional
-    asymmetry with open_incident()/close_incident(), which do NOT swallow
-    exceptions: if the incident row itself can't be created or finalized,
-    that signals a more serious database problem, and the exception should
-    propagate up into diagnose()'s existing except branch.
-    """
+    """Persist progress immediately. A missing timeline entry must not stop diagnosis."""
     if incident_id is None:
         return
     try:
@@ -323,11 +252,7 @@ def step(incident_id, name, detail):
 
 def close_incident(incident_id, status="closed", outcome=None,
                    summary=None, resolution=None, vec=None):
-    """Finalize the incident row. Replaces v6's write_back() -- the INSERT has
-    moved to open_incident(), so this only does an UPDATE. The embedding vector
-    is still written here, since it needs the redacted logs, which aren't
-    available until step 2 of the pipeline.
-    """
+    """Store the outcome and the embedding derived from redacted evidence."""
     sets = ["status = %s", "ended_at = now()"]
     args = [status]
     if outcome is not None:
@@ -346,9 +271,7 @@ def close_incident(incident_id, status="closed", outcome=None,
 
 # ---------- Work queue (replaces v5's threading.Thread) ----------
 def enqueue(group):
-    """Enqueue the work item. A unique index guarantees the same groupKey is
-    never enqueued twice, which also fixes duplicate diagnoses caused by
-    Alertmanager retransmitting after a timeout."""
+    """Deduplicate Alertmanager retries by group key."""
     key = group.get("groupKey") or json.dumps(
         group.get("commonLabels", {}), sort_keys=True)
     with closing(db()) as conn, conn, conn.cursor() as cur:
@@ -360,9 +283,7 @@ def enqueue(group):
 
 
 def claim_one():
-    """Claim one work item. SKIP LOCKED lets multiple replicas run safely in
-    parallel -- v5's threading approach was tied to a single replica, and this
-    approach removes that limitation."""
+    """SKIP LOCKED lets workers claim different jobs without blocking each other."""
     with closing(db()) as conn, conn, conn.cursor() as cur:
         cur.execute(
             """
@@ -396,10 +317,7 @@ def queue_depth():
         return cur.fetchone()[0]
 
 
-# ---------- Application-level PII redaction (protects data at rest and outbound) ----------
-# The gateway's guardrail protects content sent to the model; this layer
-# protects what gets written to Postgres, sent in emails, and recorded in
-# OTel span attributes -- none of which pass through the gateway.
+# Redact before persistence and notifications, which bypass the model gateway.
 TW_ID_RECOGNIZER = {
     "name": "TW_ID_RECOGNIZER",
     "supported_language": "en",
@@ -448,21 +366,7 @@ def _overlaps(start, end, ranges):
 
 
 def sanitize(text, protected_names=None):
-    """Returns (sanitized text, redaction spans, entity count, protected-resource hit count).
-
-    Offsets are deliberately accumulated during replacement rather than found
-    afterward via a regex for [XXX] -- logs are already full of bracketed
-    tokens ([Warning], [main], [http-nio-8080-exec-3]), and matching after
-    the fact would incorrectly frame those as redactions too.
-
-    Replacement happens back-to-front so offsets of not-yet-processed
-    entities stay valid; as a result, the collected spans are in reverse
-    order and get reversed back into reading order before returning. The
-    spans and entity count are the only data source the control-plane
-    incident-detail page uses to highlight redactions with an amber
-    background -- without them, there is no way to see on screen whether
-    redaction actually took effect.
-    """
+    """Replace spans from right to left to preserve offsets; keep Kubernetes resource names intact."""
     r = requests.post(
         f"{PRESIDIO_URL}/analyze",
         json={"text": text, "language": "en",
@@ -516,18 +420,7 @@ def _deployment_from_pod_name(name):
 
 
 def resolve_deployment(name):
-    """Resolve Alertmanager's service identity down to an actual Deployment name.
-
-    Handles three kinds of input:
-      1. HighErrorRate usually carries a Kubernetes Service name; if the Service and
-         Deployment share a name, this matches directly.
-      2. PodNotReady / PodCrashLooping carry a Pod name; follow Pod -> ReplicaSet -> Deployment.
-      3. If the Service name differs from the Deployment, read the Service selector to
-         find any Pod, then walk back up via ownerReference.
-
-    If nothing is found, returns the name unchanged -- the conservative default in
-    service_catalog will downgrade an unknown service to notify_only.
-    """
+    """Resolve Pod and Service labels through owner references; unknown names retain the default policy."""
     try:
         apps_v1.read_namespaced_deployment(name, NAMESPACE)
         return name
@@ -563,18 +456,7 @@ def resolve_deployment(name):
 
 
 def fetch_logs(deployment, tail_lines=100, previous=False):
-    """Find the Pod via the Deployment's own selector, rather than guessing a label.
-
-    v6.1: tail_lines raised from 100 to 500, and a new `previous` parameter was
-    added -- previous=True reads the logs of the prior container instance,
-    which is especially useful when the probe has already restarted once,
-    since the shorter default window can no longer reach the last state
-    before that restart.
-
-    This is a live read at diagnosis time, not a log storage system. Historical
-    queries are handled by a dedicated log system via the deep link that
-    build_log_query_url() provides.
-    """
+    """Select Pods using the Deployment selector; previous=True reads the terminated container."""
     try:
         dep = apps_v1.read_namespaced_deployment(deployment, NAMESPACE)
         sel = ",".join(f"{k}={v}"
@@ -590,21 +472,7 @@ def fetch_logs(deployment, tail_lines=100, previous=False):
 
 
 def fetch_events(deployment):
-    """Read the Kubernetes Events related to this Deployment (added in v6.1).
-
-    Why this is the highest-ROI addition: RBAC has allowed reading events
-    since day one (the Role already includes "events"), but v5/v6 never
-    actually read them. Events spell out "why" directly -- OOMKilling,
-    FailedScheduling, probe failure messages, ImagePullBackOff -- things that
-    usually aren't visible in the logs at all (when a container is OOM-killed,
-    the log stream is simply cut off; there's no line saying "I was OOM killed").
-
-    Per ADR 5.0b: Events are structured records (reason/type/message/timestamp)
-    that come from the K8s API itself rather than free-form application
-    output, which puts them in the category of data that "should be queried
-    synchronously" -- consistent with, not in conflict with, the "just keep a
-    link" strategy used for logs.
-    """
+    """Events expose failures such as OOM kills that may never reach application logs."""
     try:
         dep = apps_v1.read_namespaced_deployment(deployment, NAMESPACE)
         sel = ",".join(f"{k}={v}"
@@ -719,11 +587,7 @@ def promql_scalar(q):
 
 
 def query_node_health():
-    """Node-level status (added in v6.1). steal_pct matters in particular --
-    it is the only internally visible signal that a T-series EC2 instance is
-    exhausting its CPU credits (the credit balance itself is only exposed in
-    CloudWatch and cannot be read from inside the OS).
-    """
+    """Collect node signals to distinguish application failures from resource pressure."""
     vals = {k: promql_scalar(q) for k, q in NODE_QUERIES.items()}
     lines = [f"{k}={v}" for k, v in vals.items() if v is not None]
     if vals.get("steal_pct") and vals["steal_pct"] > 10:
@@ -733,25 +597,12 @@ def query_node_health():
 
 
 def query_dependency_health(deps):
-    """Upstream dependency health (added in v6.1).
-
-    This is the direct countermeasure for "mistaking a DB lock contention
-    issue for something restart can fix" -- the model sees upstream status
-    first, then decides whether acting on the downstream service makes sense.
-    deps comes from service_catalog.depends_on.
-
-    v6.1.2: when deps is empty, explicitly return "no known dependencies"
-    instead of defaulting to a postgres check -- the demo services in this
-    environment don't all connect to a database, and hard-coding a postgres
-    check would feed irrelevant evidence into the prompt and mislead the diagnosis.
-    """
+    """Query only catalogued dependencies so unrelated failures do not enter the prompt."""
     if not deps:
         return "(此服務在目錄中沒有登記外部相依)"
     out = []
     for d in deps:
-        # For ordinary K8s dependencies we use Pod Ready; once Postgres has moved
-        # to managed RDS there are no more postgres-* Pods in the cluster, so
-        # "no Pod found" must not be mistaken for an upstream failure.
+        # Managed RDS has no local Pod; absence of postgres-* Pods is not a failure.
         if d == "postgres" and PGHOST != "postgres":
             ready = "managed-rds(n/a)"
         else:
@@ -760,9 +611,7 @@ def query_dependency_health(deps):
                 f'condition="true",pod=~"{d}-.*"}} == 1)')
         extra = ""
         if d == "postgres":
-            # Both self-hosted and RDS Postgres expose internal DB state via
-            # postgres_exporter. pg_locks_count has no "granted" dimension,
-            # so we use wait_event_type=Lock instead.
+            # Use wait_event_type=Lock: pg_locks_count has no granted label.
             lock_waiters = promql_scalar('sum(pg_stat_activity_count{wait_event_type="Lock"})')
             conns = promql_scalar('sum(pg_stat_activity_count)')
             longtx = promql_scalar('max(pg_stat_activity_max_tx_duration)')
@@ -810,14 +659,7 @@ def query_hpa_status(service):
 
 
 def build_log_query_url(template, service):
-    """Build a deep link for log queries, used by notification emails and (in the
-    future) the control-plane UI.
-
-    Added in v6.1. Deliberately uses urllib.parse.quote() instead of hand-rolled
-    string interpolation -- unencoded special characters in a service name or
-    query syntax (spaces, colons, braces) break the URL structure, which is
-    especially common when building CloudWatch/Grafana deep links.
-    """
+    """URL-encode service names so special characters cannot change query structure."""
     if not template:
         return None
     from urllib.parse import quote
@@ -846,16 +688,7 @@ _STOPWORDS = {
 
 
 def keyword_query(text, alertname, limit=10):
-    """Extract retrieval keywords from the logs and join them with OR into a
-    string that websearch_to_tsquery can consume.
-
-    v6 fix: v5 passed the service name instead, which made the sparse
-    (keyword) leg of the search target the wrong thing -- RRF effectively
-    degraded into pure vector search without ever raising an error. Passing
-    the entire log block directly would be even worse -- plainto_tsquery ANDs
-    every term together, so the result set is always empty. We must extract a
-    small number of high-signal terms and join them with OR.
-    """
+    """Join selected log terms with OR; requiring every word would discard useful matches."""
     seen, out = set(), []
     for tok in _TOKEN_RE.findall(text or ""):
         low = tok.lower()
@@ -890,7 +723,7 @@ kw AS (
 SELECT i.service, i.summary, i.resolution,
        (COALESCE(1.0/(60+vec.rnk),0) + COALESCE(1.0/(60+kw.rnk),0))
        * POWER(0.5, EXTRACT(EPOCH FROM (now() - i.created_at)) / (30 * 86400))
-       * i.trust_weight AS score                       -- added in v7, see note below
+       * i.trust_weight AS score                      
 FROM incidents i
 LEFT JOIN vec ON vec.id = i.id
 LEFT JOIN kw  ON kw.id  = i.id
@@ -900,16 +733,7 @@ ORDER BY score DESC LIMIT 3;
 
 
 def hybrid_search(keywords, vec):
-    """v7 fix: `HYBRID_SQL`'s score never actually read `trust_weight` through v6.
-
-    Seed data set it to a default value, and a later manual correction
-    deliberately raised it to 2.0, with that manual correction described as
-    "the real source of the knowledge base's self-improvement." But that 2.0
-    never once influenced a search result: `trust_weight` was a column that
-    got written but never read back. The `* i.trust_weight` above is the
-    one-line fix for that gap -- without it, the claim about a "real source"
-    of self-improvement did not actually hold.
-    """
+    """Combine keyword and vector ranks, weighted by the stored trust score."""
     vector_literal = "[" + ",".join(str(x) for x in vec) + "]"
     with closing(db()) as conn, conn, conn.cursor() as cur:
         cur.execute(HYBRID_SQL, {"v": vector_literal, "q": keywords})
@@ -917,22 +741,7 @@ def hybrid_search(keywords, vec):
 
 
 def call_llm(prompt, schema=None):
-    """Call through LiteLLM and record it using OTel GenAI semantic conventions.
-
-    Two changes in v6:
-      1. Tracing switched to OTel standard attributes; no vendor-specific SDK
-      2. The span now uses a context manager -- v5 required manually calling
-         gen.end() on every exception path, which was correctness maintained
-         by discipline; the `with` block makes it structurally guaranteed instead
-
-    v7 change: the return value changed from plain text to a dict that also
-    carries token usage, model name, and cost -- in v6 these were only written
-    into OTel span attributes, and spans are transient (traces are deliberately
-    not archived), so the data was gone by the next day. When cost can't be
-    determined, this returns None, never 0 -- $0.0000 would imply the
-    diagnosis was free, whereas None correctly means "cost unknown"; the two
-    convey opposite meanings.
-    """
+    """Return model output and usage for the incident timeline; unknown cost stays None."""
     with tracer.start_as_current_span(f"{sc.OP_CHAT} judge") as span:
         span.set_attribute(sc.ATTR_OPERATION, sc.OP_CHAT)
         span.set_attribute(sc.ATTR_PROVIDER, "aws.bedrock")
@@ -988,18 +797,7 @@ def extract_json(raw):
 
 
 def decide(prompt, retries=2):
-    """Obtain a validated RemediationAction, plus usage info for this diagnosis.
-
-    Portability by design: when USE_STRUCTURED=false, this falls back entirely
-    to the prompt + parse path. Switching to a backend that doesn't support
-    json_schema (e.g. some Ollama models) only requires changing an
-    environment variable; no code changes needed.
-
-    v7 change: call_llm()'s return shape changed from plain text to a dict,
-    and this function was updated to match; it now returns (act, llm), where
-    llm carries the usage and cost of the last successful call, which
-    diagnose() writes into the "judged" step of incident_steps.
-    """
+    """Validate model output and fall back to notification after parsing retries fail."""
     fmt = response_format() if USE_STRUCTURED else None
     llm = call_llm(prompt, schema=fmt)
     raw = llm["content"]
@@ -1026,18 +824,7 @@ def decide(prompt, retries=2):
 
 # ---------- Remediation and verification ----------
 def still_firing(alertname, alert_service):
-    """Re-query Prometheus right before acting, to confirm the issue for
-    "this exact service" is still present.
-
-    Cannot rely on alertname alone. HighErrorRate / PodNotReady can be firing
-    for multiple services at once; querying by alertname alone would let
-    service A be mistaken for "still alerting" and continue to be remediated
-    even after A has recovered, just because B is still firing. This uses the
-    Alertmanager's original `service` label rather than the name after
-    resolve_deployment() -- PodNotReady's service label is a Pod name to begin
-    with, and switching it to the Deployment name would fail to match the
-    original alert.
-    """
+    """Match the original alert service label, not the resolved Deployment or just the alert name."""
     q = (
         'ALERTS{alertname=' + json.dumps(alertname) +
         ',alertstate="firing",service=' + json.dumps(alert_service) + '}'
@@ -1063,31 +850,14 @@ def remediate(act):
                     time.strftime("%Y-%m-%dT%H:%M:%SZ")}}}}})
         return True
     if act.action == "rollback":
-        # Defensive backstop: the normal flow already downgrades rollback to
-        # notify_only during the guard stage. If some future code path bypasses
-        # the guard, this still refuses to execute the high-risk action directly.
+        # Rollback requires GitOps approval and must never execute through this function.
         log.warning("rollback reached remediate() unexpectedly; refusing")
         return False
     return False
 
 
 def verify(deployment, wait=None, incident_id=None):
-    """Post-remediation verification: wait `wait` seconds, then confirm the
-    Deployment's new rollout has actually completed.
-
-    Checking only "at least one Pod is Ready" would mistake a healthy Pod
-    from the old ReplicaSet for a successful remediation. In the scenario
-    where the underlying GitOps spec is still broken, an old Pod may keep
-    serving traffic while the new ReplicaSet is CrashLooping; this case must
-    be judged as failed.
-
-    v7 adds incident_id: this function now writes its own "verified" timeline
-    step, instead of diagnose() reassembling the same PromQL query and saving
-    it again separately -- duplicating the query string in two places risks
-    one being updated and the other forgotten, so the query shown on screen
-    no longer matches the one that actually ran, and that kind of drift can't
-    be detected automatically.
-    """
+    """Require the new rollout to converge; healthy Pods from the old ReplicaSet are insufficient."""
     waited = VERIFY_WAIT if wait is None else wait
     time.sleep(waited)
     detail = {"waited_seconds": waited}
@@ -1134,17 +904,10 @@ def verify(deployment, wait=None, incident_id=None):
     return ok
 
 
-# tier 0 is the policy-critical path that must "never be auto-remediated" and
-# maps to the highest severity; tier 3 is the lowest.
-# The severity label is placed at the very front of the subject line so the
-# recipient can triage from the inbox list without having to open the email.
+# Tier 0 has the highest severity and forbids automatic remediation.
 _TIER_SEVERITY = {0: "SEV1", 1: "SEV2", 2: "SEV3", 3: "SEV4"}
 
-# Maps the code in diagnose()'s guard["downgraded_by"] to a human-readable
-# one-line reason. Note: the reason text below is intentionally kept in
-# Chinese for the on-call recipient -- before this localization existed,
-# recipients only saw internal codes like "human_approval_required", which
-# still meant going back to ask an engineer "what does this email actually mean?"
+# Translate policy codes for the on-call recipient.
 _GUARD_REASON_TEXT = {
     "target_mismatch": "模型判讀鎖定的服務與告警來源不符,系統已攔截並改為僅通知,不執行任何動作。",
     "l2_not_implemented": "模型建議的動作是高風險的 rollback;目前僅支援走 GitOps 核准流程執行,不會自動執行,已降級為通知。",
@@ -1154,12 +917,7 @@ _GUARD_REASON_TEXT = {
     "alert_resolved": "準備動手前重新確認,告警已自行恢復,因此未執行任何修復動作。",
 }
 
-# The SNS Subject field must be ASCII, with no line breaks, and at most 100
-# characters (RFC 2822 header). Putting Chinese in it makes SNS silently
-# replace it with the default "AWS Notification Message", giving no clue
-# which service is affected -- so the subject line keeps a separate,
-# plain-English version, while the richer Chinese explanation stays in the
-# email body.
+# Keep SNS subjects short and ASCII; localized details belong in the body.
 _STATUS_ASCII = {
     "diagnose_error": "diagnose error",
     "verify_failed": "remediation unverified",
@@ -1277,34 +1035,7 @@ def notify_owner(meta, service, alertname, trace_id, *, kind, action=None,
                  escalate=False, incident_id=None, log_excerpt=None,
                  events_excerpt=None, alert_labels=None, model_action=None,
                  model_reason=None):
-    """Publish an alert notification to the SNS topic, using a fixed layout
-    modeled on common alert-email conventions.
-
-    The layout follows the conventions of alert notification emails like
-    CloudWatch/PagerDuty/Opsgenie: the subject carries a severity prefix
-    (SEV1-4, mapped from tier) for easy inbox scanning; the body is split into
-    "Summary / Event Details / Why You're Receiving This / Evidence Excerpt /
-    Related Links" sections, ending with an automated-no-reply disclaimer.
-    Only redacted excerpts go in the email body; the full content is reached
-    via a deep link built from log_query_url_template.
-
-    Why SNS instead of calling SES directly: if SES sends using a free-mail
-    address (Yahoo/Gmail-style) as the sender, it gets rejected by any
-    recipient enforcing DMARC (SES is not an authorized sending server for
-    those domains, so SPF/DKIM can't align). SNS notification emails are
-    always sent from a domain Amazon itself has authorized, never
-    impersonating a user's mailbox, so this problem never triggers. The
-    tradeoff is that the recipient becomes "the fixed list subscribed to this
-    topic" rather than an address dynamically chosen from service_catalog --
-    so owner_email/escalation_email are instead only listed in the email body
-    for human reference and to track who should handle it; they are no
-    longer the actual delivery target.
-
-    `kind` determines the wording of the summary and subject; three values:
-      "awaiting_decision" -- the model/guard chose notify_only; nothing was ever attempted
-      "verify_failed"     -- remediation was attempted, but verify() did not pass
-      "diagnose_error"    -- the diagnosis flow itself raised an exception
-    """
+    """Send redacted evidence to SNS subscribers. Catalog owner addresses label responsibility only."""
     tier = meta.get("tier", 0)
     severity = _TIER_SEVERITY.get(tier, "SEV?")
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -1321,9 +1052,7 @@ def notify_owner(meta, service, alertname, trace_id, *, kind, action=None,
         status = "需要人工決定"
         summary = "系統判讀完成但未自動執行修復,原因如下,請確認並決定後續動作。"
 
-    # Subject line: an SNS email's Subject must be pure ASCII; using the
-    # Chinese `status` value here would get silently replaced by SNS with the
-    # generic "AWS Notification Message", so we look up an English version instead.
+    # Use the ASCII status in the SNS subject.
     status_ascii = _STATUS_ASCII.get(kind, "needs decision")
     subject = f"[AIOps][{severity}] {service} - {alertname} - {status_ascii}"[:100]
 
@@ -1405,19 +1134,7 @@ def notify_owner(meta, service, alertname, trace_id, *, kind, action=None,
 
 def build_prompt(service, alertname, logs, similar, meta,
                  events="", node="", deps="", hpa=""):
-    """Build the prompt sent to the model.
-
-    v6.1: added three parameters -- events / node / deps (all optional,
-    defaulting to an empty string to stay backward compatible, so existing
-    callers using the old call signature keep working). These three are a
-    fixed evidence package (approach A), rather than letting the model decide
-    for itself what to query (approach B) -- consistent with this codebase's
-    overall design stance of predictable token cost, fully redactable input,
-    and no risk of runaway query loops.
-
-    v10.5: added hpa evidence; replicas are managed by the Kubernetes HPA, and
-    the AI no longer performs scaling.
-    """
+    """Use a fixed evidence set to bound model access and keep HPA in charge of replicas."""
     hist = "\n".join(f"- {s}: {sm} -> {r}"
                      for s, sm, r, _ in similar) or "(無相似歷史事故)"
     deploy_hint = ""
@@ -1512,9 +1229,7 @@ def apply_guards(act, service, meta, alertname, alert_service):
             action="notify_only", service=service,
             reason=f"斷路器開啟:{CIRCUIT_WINDOW_MIN} 分鐘內已達修復上限")
     elif act.action != "notify_only":
-        # Only check still_firing when actually about to act; when the
-        # model already chose notify_only, this check is "not run" and
-        # must stay None -- it must not be faked as True.
+        # None means the alert check was not run, not that it passed.
         if not still_firing(alertname, alert_service):
             guard["still_firing"] = False
             guard["downgraded_to"], guard["downgraded_by"] = \
@@ -1524,14 +1239,7 @@ def apply_guards(act, service, meta, alertname, alert_service):
         else:
             guard["tier_policy"] = f"tier {meta['tier']} + 自動修復已啟用"
             guard["still_firing"] = True
-    # If act.action was already notify_only, the five-stage guard
-    # never needed to run still_firing. tier_policy / still_firing
-    # stay None to mean "not run", not "passed".
-    # But regardless of whether the model wrote service as "unknown",
-    # a Pod name, or something else, this incident's audited service
-    # must be reset to the Deployment already resolved earlier,
-    # otherwise incidents and remediation_log would record the same
-    # incident under two different service names.
+    # Keep the audited target aligned with the resolved Deployment, including notification-only results.
     if act.action == "notify_only" and act.service != service:
         act = RemediationAction(action="notify_only", service=service,
                                 reason=act.reason)
@@ -1540,16 +1248,7 @@ def apply_guards(act, service, meta, alertname, alert_service):
 
 
 def diagnose(alert):
-    """v7 change: diagnose() went from "only writing the conclusion" to
-    "writing down the whole process".
-
-    Every step calls step() to persist intermediate results into
-    incident_steps -- in v6 this data existed only in local variables and
-    vanished as soon as the function returned, leaving the control-plane
-    incident-detail page with nothing to display. The incident row also
-    changed from "only INSERTed at close time" to "INSERTed at the start,
-    UPDATEd at close", making "diagnosing" queryable as a state for the first time.
-    """
+    """Record evidence, apply policy, and verify any action before recording recovery."""
     labels = alert.get("labels", {})
     alertname = labels.get("alertname", "unknown")
     # Keep Alertmanager's original service label so still_firing() can query it precisely.
@@ -1561,12 +1260,7 @@ def diagnose(alert):
     started_at = labels.get("startsAt") or alert.get("startsAt")
 
     if in_cooldown(alertname, service):
-        # v7: even a cooldown-blocked run should leave a trace. In v6 this was
-        # just log.info() followed by a direct return -- not even an OTel span
-        # was opened, so this decision left no trace anywhere in the system;
-        # the only record was Pod stdout, gone the next day when the cluster
-        # got rebuilt. Create an incident row with a single "queued" entry,
-        # without calling the model, making this path visible for the first time.
+        # Record cooldown decisions so skipped alerts remain visible in the timeline.
         iid = open_incident(alertname, service, None, started_at)
         step(iid, "queued", {
             "cooldown": True, "cooldown_min": COOLDOWN_MIN,
@@ -1590,10 +1284,7 @@ def diagnose(alert):
         clean = ""
         clean_events = ""
         try:
-            # For CrashLoop, the most valuable data is usually the last few
-            # lines of the "previously terminated container". If a previous
-            # log doesn't exist, the Kubernetes API errors out, so fall back
-            # to the current log.
+            # The previous container has the crash evidence; fall back when its log is unavailable.
             if alertname == "PodCrashLooping":
                 raw_logs = fetch_logs_for_alert(
                     alertname, service, labels, previous=True)
@@ -1601,13 +1292,9 @@ def diagnose(alert):
                     raw_logs = fetch_logs_for_alert(alertname, service, labels)
             else:
                 raw_logs = fetch_logs_for_alert(alertname, service, labels)
-            raw_events = fetch_events_for_alert(alertname, service, labels)  # v6.1
+            raw_events = fetch_events_for_alert(alertname, service, labels)
 
-            # 1. Application-level redaction + injection check
-            # v6.1: an Event's message field can contain probe response
-            # content, which is text an attacker can influence just like
-            # logs, so it must go through the same redaction and checks --
-            # being "structured data" doesn't exempt Events from this step.
+            # Event messages can contain attacker-controlled content; sanitize and check them like logs.
             protected_names = {
                 service, raw_name, alert_service,
                 labels.get("job_name"), labels.get("job"), labels.get("namespace"),
@@ -1628,8 +1315,6 @@ def diagnose(alert):
 
             if looks_like_injection(clean) or looks_like_injection(clean_events):
                 raise ValueError("suspected prompt injection, refused")
-
-            # 1b. Fixed evidence package: node status + dependency health (v6.1, approach A)
             node_ev = query_node_health()
             deps_ev = query_dependency_health(meta.get("depends_on"))
             hpa_ev = query_hpa_status(service)
@@ -1641,10 +1326,7 @@ def diagnose(alert):
             kw = keyword_query(clean, alertname)
             log.info("hybrid keywords: %s", kw)
             similar = hybrid_search(kw, vec)
-            # hybrid_search returns a list of tuples (psycopg2's default
-            # cursor, no cursor_factory specified); column order follows
-            # HYBRID_SQL's SELECT: service, summary, resolution, score --
-            # there is no id/outcome.
+            # Query columns are service, summary, resolution, score.
             step(iid, "retrieved", {
                 "keyword_query": kw,
                 "hit_count": len(similar),
@@ -1665,13 +1347,7 @@ def diagnose(alert):
                 "cost_usd": llm["cost_usd"], "action": act.action,
                 "reason": act.reason})
 
-            # 4. Five-stage downgrade check. rollback is not yet implemented
-            # in the core system, so it must be downgraded to notify_only
-            # before remediate() is actually called; it's not enough to let
-            # remediate() return False while action="rollback" still gets
-            # written into remediation_log, otherwise the overview/weekly
-            # stats would count a rollback that was "never actually executed"
-            # as an automated remediation.
+            # Downgrade unsupported actions before recording them as attempted remediation.
             act, guard = apply_guards(act, service, meta, alertname, alert_service)
 
             step(iid, "guarded", guard)
@@ -1708,14 +1384,7 @@ def diagnose(alert):
             log.info("done %s/%s action=%s verified=%s outcome=%s",
                      alertname, service, act.action, ok, outcome)
         except Exception as exc:
-            # v7: the exception path deliberately leaves the incident at
-            # status='running' rather than changing it to 'failed'. agent.py
-            # can be killed by Kubernetes (OOM, node eviction) before
-            # step(iid, "failed", ...) ever executes, in which case this
-            # step() call never gets a chance to run at all. The control
-            # plane treats "status='running' and more than 5 minutes since
-            # the last step" as a stall (timeline_stale), which covers both
-            # cases; 'failed' alone would only cover one.
+            # Keep failed diagnosis running so the UI stall check also covers workers killed before recording failure.
             step(iid, "failed", {"error": str(exc)[:300]})
             log.exception("diagnose failed for %s", service)
             notify_owner(meta, service, alertname, trace_id,
@@ -1725,13 +1394,7 @@ def diagnose(alert):
 
 
 def diagnose_group(payload):
-    """v6: preserve Alertmanager's grouping, diagnosing each alert individually
-    but sharing a single span tree.
-
-    Alertmanager already correlates alerts via group_by; v5 threw that away
-    inside the webhook handler, which discarded one of the most mature
-    capabilities in the whole AIOps pipeline.
-    """
+    """Keep one trace for the Alertmanager group while diagnosing alerts individually."""
     alerts = payload.get("alerts", [])
     with tracer.start_as_current_span("alert_group") as span:
         span.set_attribute("w3.group.key", payload.get("groupKey", ""))
@@ -1770,9 +1433,7 @@ def _authorized_ask_request():
 
 
 def _incident_context(incident_id):
-    """Read-only, no writes. Deliberately does not reuse platform-backend's REST
-    response -- what's needed here is compact JSON to feed the LLM, not
-    display-oriented data for a human-facing screen."""
+    """Load compact stored evidence for Q&A without querying live infrastructure."""
     with closing(db()) as conn, conn, conn.cursor() as cur:
         cur.execute(
             "SELECT service, alertname, status, outcome, summary, resolution "
@@ -1796,16 +1457,7 @@ def _incident_context(incident_id):
 
 @app.route("/incidents/<int:incident_id>/ask", methods=["GET"])
 def ask_incident(incident_id):
-    """Read-only Q&A: answers only from this incident's already-stored record,
-    with no tool-calling ability and no access to the K8s/AWS API. Even if
-    successfully prompt-injected, the worst case is a wrong answer -- it can
-    never turn into an executed action.
-
-    Deliberately uses GET instead of POST: CloudFront's /api/* only allows
-    GET/HEAD/OPTIONS (see main design doc §6.7/§12), so a POST here would be
-    rejected by CloudFront's native 403 at the edge layer, never even
-    reaching engops-api. This endpoint is inherently a read-only query, and
-    GET is also the more honest choice semantically."""
+    """Use stored evidence only. GET is required by the CloudFront API method allowlist."""
     if not _authorized_ask_request():
         return jsonify({"error": "unauthorized"}), 401
     question = request.args.get("question", "").strip()
@@ -1837,11 +1489,7 @@ def ask_incident(incident_id):
 
 
 def worker_loop():
-    """A single long-running worker. Differences from v5:
-       - Work lives in Postgres, so it gets reclaimed after a Pod restart (once locked_at expires)
-       - Only one job is processed at a time, which naturally caps concurrent remediations
-       - Scales horizontally across multiple replicas without duplicate processing
-    """
+    """Process one claimed job at a time; expired leases allow recovery after worker restarts."""
     while True:
         try:
             job = claim_one()
