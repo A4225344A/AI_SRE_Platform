@@ -39,7 +39,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: "22.12.0"
+          node-version-file: platform-ui/.node-version
           cache: npm
           cache-dependency-path: platform-ui/package-lock.json
 

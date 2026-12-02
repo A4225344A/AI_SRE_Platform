@@ -6,23 +6,23 @@
 
 Agent 接收平台監控訊號、補充診斷資訊、呼叫 LLM 工具，並依安全設定提出或執行修復操作。它需要實際的服務依賴，不能只執行單一 Python 檔案就完成整個平台的啟動。
 
-原始操作筆記中的 `~/agent-src/` 是部署位置範例；目前原始碼位於 monorepo 的 `platform-agent/`。
 
 ## 目錄與功能
 
 ```text
 platform-agent/
-├── Dockerfile
-├── .env.example
-├── requirements.in
-├── requirements.lock
-├── scripts/
-└── src/
-    ├── agent.py
-    └── genai_semconv.py
+  Dockerfile
+  requirements.in / requirements.lock
+  tests/ / pytest.ini
+  eval_judge.py / replay.py
+  src/agent/
+    app.py / config.py / clients.py / telemetry.py
+    db.py / queue.py / sanitize.py / prom.py
+    k8s.py / llm.py / notify.py / diagnose.py
+    genai_semconv.py / __main__.py
 ```
 
-- `agent.py` 接收 Alertmanager webhook 並處理告警佇列。
+- `src/agent/app.py` 接收 Alertmanager webhook 並處理告警佇列。
 - `genai_semconv.py` 集中管理 GenAI 遙測語意欄位。
 - `Dockerfile` 從 `src/` 建置以 Python 3.11 執行的容器。
 - `requirements.lock` 由 `requirements.in` 產生，使用 hash 固定依賴；產生環境須與 Docker／CI 一致。
@@ -44,7 +44,7 @@ platform-agent/
 
 ```bash
 python -m py_compile src/agent/app.py src/agent/genai_semconv.py
-python scripts/smoke_import.py
+python eval_judge.py --replay
 python -m pytest
 ```
 
