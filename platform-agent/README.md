@@ -26,7 +26,7 @@ python -m pytest
 python eval_judge.py --replay
 ```
 
-Tests use a shared environment fixture and mocked services. Replay supplies fixed raw model responses to the real parser and policy guards, including a response targeting another service. It blocks network/database calls and is not a model-quality benchmark.
+Tests use a shared environment fixture and mocked services. CI also prints line coverage with pytest-cov; it does not claim complete integration coverage. Replay supplies fixed raw model responses to the real parser and policy guards, including a response targeting another service. It blocks network/database calls and is not a model-quality benchmark.
 
 For a live model evaluation, run `python eval_judge.py` with the required service configuration. `--report` stores live evaluation results in PostgreSQL; it cannot be combined with `--replay`.
 

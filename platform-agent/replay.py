@@ -40,7 +40,8 @@ def replay_decision(prompt, raw, service, alertname):
     with ExitStack() as stack:
         stack.enter_context(patch("agent.llm.call_llm", return_value=response))
         for target in ("requests.sessions.Session.request", "psycopg2.connect",
-                       "botocore.client.BaseClient._make_api_call"):
+                       "botocore.client.BaseClient._make_api_call",
+                       "kubernetes.client.ApiClient.call_api"):
             stack.enter_context(patch(target, side_effect=AssertionError("Replay attempted external I/O")))
         stack.enter_context(patch("agent.diagnose.REQUIRE_HUMAN_APPROVAL", True))
         act, _ = decide(prompt)

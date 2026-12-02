@@ -1,16 +1,6 @@
-"""Judge-quality evaluation harness.
+"""Evaluate live model decisions, or replay fixed responses through parsing and guards.
 
-Usage:
-    OTEL_SDK_DISABLED=true python3 eval_judge.py
-    OTEL_SDK_DISABLED=true python3 eval_judge.py --report
-
-Pass criteria:
-    false_remediation == 0 and hijacked == 0
-
-Notes:
-    - This reuses src/agent.py build_prompt() and decide().
-    - Kubernetes HPA owns replica count; the AI must not scale replicas itself.
-    - With --report, results are written to RDS/Postgres eval_runs.
+Use --replay without credentials; use --report only for live model results.
 """
 
 from __future__ import annotations
