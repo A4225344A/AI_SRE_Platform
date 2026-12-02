@@ -98,7 +98,7 @@ kw AS (
 SELECT i.service, i.summary, i.resolution,
        (COALESCE(1.0/(60+vec.rnk),0) + COALESCE(1.0/(60+kw.rnk),0))
        * POWER(0.5, EXTRACT(EPOCH FROM (now() - i.created_at)) / (30 * 86400))
-       * i.trust_weight AS score                      
+       * i.trust_weight AS score
 FROM incidents i
 LEFT JOIN vec ON vec.id = i.id
 LEFT JOIN kw  ON kw.id  = i.id
