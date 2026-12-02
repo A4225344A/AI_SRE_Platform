@@ -10,7 +10,8 @@ class NotificationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         global agent
-        import agent
+        import importlib
+        agent = importlib.import_module("agent.notify")
 
     def test_notification_includes_logs_solution_and_site_url(self):
         meta = {

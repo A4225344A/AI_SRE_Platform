@@ -1,10 +1,4 @@
-"""OpenTelemetry GenAI semantic convention attribute mapping.
-
-The GenAI semantic conventions are still evolving, so agent code should import
-these constants instead of spelling `gen_ai.*` attribute names inline. If a
-future semantic-conventions release renames an attribute, update this file and
-keep the rest of the agent stable.
-"""
+"""Keep GenAI attribute names in one place as OTel conventions change."""
 
 # Span naming convention: "{operation} {model}", for example "chat judge".
 OP_CHAT = "chat"

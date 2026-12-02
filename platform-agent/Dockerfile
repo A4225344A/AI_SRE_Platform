@@ -12,4 +12,4 @@ RUN useradd --system --no-create-home --uid 10001 appuser
 USER appuser
 
 EXPOSE 8080
-CMD ["python", "agent.py"]
+CMD ["python", "-m", "agent"]

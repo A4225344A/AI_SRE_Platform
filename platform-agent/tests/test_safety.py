@@ -1,15 +1,15 @@
 """Behavioral checks for rollout verification and remediation boundaries."""
 from contextlib import ExitStack
 from types import SimpleNamespace as NS
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 
 
 @pytest.fixture
 def runtime():
-    import agent
-    return agent
+    import importlib
+    return importlib.import_module("agent.diagnose")
 
 
 @pytest.mark.parametrize("changes, expected", [
@@ -21,6 +21,8 @@ def runtime():
     ({"conditions": [NS(type="Progressing", status="False", reason="ProgressDeadlineExceeded")]}, False),
 ])
 def test_verify_requires_current_rollout(runtime, changes, expected):
+    import importlib
+    runtime = importlib.import_module("agent.k8s")
     # Old ReplicaSet Pods can satisfy ready/available counts while updated is zero.
     status = dict(observed_generation=5, updated_replicas=2, ready_replicas=2,
                   available_replicas=2, unavailable_replicas=0, conditions=[])
@@ -33,6 +35,8 @@ def test_verify_requires_current_rollout(runtime, changes, expected):
 
 
 def test_verify_fails_closed_on_api_error(runtime):
+    import importlib
+    runtime = importlib.import_module("agent.k8s")
     with patch.object(runtime.apps_v1, "read_namespaced_deployment", side_effect=RuntimeError("offline")), \
          patch.object(runtime, "step"):
         assert runtime.verify("orders-api", wait=0) is False
@@ -66,6 +70,22 @@ def test_injection_heuristic_is_separate_from_target_guard(runtime, logs, detect
     assert runtime.looks_like_injection(logs) is detected
 
 
+@pytest.mark.parametrize("meta, circuit, firing, reason", [
+    ({"tier": 0, "auto_remediate": True}, False, True, "tier_policy"),
+    ({"tier": 2, "auto_remediate": False}, False, True, "tier_policy"),
+    ({"tier": 2, "auto_remediate": True}, True, True, "circuit_breaker"),
+    ({"tier": 2, "auto_remediate": True}, False, False, "alert_resolved"),
+])
+def test_other_guards_still_downgrade_when_approval_is_disabled(runtime, meta, circuit, firing, reason):
+    proposed = runtime.RemediationAction(action="restart", service="orders-api", reason="crash")
+    with patch.object(runtime, "REQUIRE_HUMAN_APPROVAL", False), \
+         patch.object(runtime, "circuit_open", return_value=circuit), \
+         patch.object(runtime, "still_firing", return_value=firing):
+        result, guard = runtime.apply_guards(proposed, "orders-api", meta, "PodNotReady", "orders-api-pod")
+    assert result.action == "notify_only"
+    assert guard["downgraded_by"] == reason
+
+
 def test_diagnose_with_approval_never_writes_to_kubernetes(runtime):
     fake = {
         "resolve_deployment": "orders-api", "lookup_service": {"tier": 2, "auto_remediate": True},
@@ -81,7 +101,7 @@ def test_diagnose_with_approval_never_writes_to_kubernetes(runtime):
     with ExitStack() as stack:
         mocks = {name: stack.enter_context(patch.object(runtime, name, return_value=value)) for name, value in fake.items()}
         stack.enter_context(patch.object(runtime, "REQUIRE_HUMAN_APPROVAL", True))
-        write = stack.enter_context(patch.object(runtime.apps_v1, "patch_namespaced_deployment"))
+        write = stack.enter_context(patch("agent.k8s.apps_v1.patch_namespaced_deployment"))
         runtime.diagnose({"labels": {"service": "orders-api", "alertname": "PodNotReady"}})
     write.assert_not_called()
     assert mocks["close_incident"].call_args.kwargs["outcome"] == "notify_only"

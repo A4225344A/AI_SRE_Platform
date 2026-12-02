@@ -30,7 +30,7 @@ jobs:
           cache-dependency-path: platform-agent/requirements.lock
 
       - name: Install tooling
-        run: python -m pip install --upgrade pip-tools==7.6.1 pip-audit==2.10.1 pytest==9.1.1
+        run: python -m pip install --upgrade pip-tools==7.6.1 pip-audit==2.10.1 pytest==9.1.1 pytest-cov==7.0.0
 
       - name: Verify lock file is current
         run: |
@@ -50,7 +50,10 @@ jobs:
         run: python -m compileall -q src tests eval_judge.py
 
       - name: Run tests
-        run: python -m pytest -q
+        run: python -m pytest -q --cov=agent --cov-report=term-missing
+
+      - name: Replay parser and policy cases without a model
+        run: python eval_judge.py --replay
 
   docker:
     if: vars.EXPERIMENTAL_PUBLISH_ENABLED == 'true' && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))

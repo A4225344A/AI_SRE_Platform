@@ -21,7 +21,8 @@ class SanitizeResourceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         global agent
-        import agent
+        import importlib
+        agent = importlib.import_module("agent.sanitize")
 
     def test_kubernetes_resource_names_are_not_masked_as_people(self):
         pod_name = "orders-api-7cdfbf8747-btc6h"

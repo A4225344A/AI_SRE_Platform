@@ -10,7 +10,8 @@ class AskIncidentTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         global agent
-        import agent
+        import importlib
+        agent = importlib.import_module("agent.app")
         cls.client = agent.app.test_client()
 
     def test_rejects_missing_token(self):

@@ -25,13 +25,13 @@ def main() -> None:
     os.environ.update({key: os.environ.get(key, value) for key, value in ENV_DEFAULTS.items()})
     sys.path.insert(0, "src")
 
-    import agent
+    from agent.app import app
 
-    response = agent.app.test_client().get("/healthz")
+    response = app.test_client().get("/healthz")
     if response.status_code != 200:
         raise SystemExit(f"healthz failed: {response.status_code} {response.get_data(as_text=True)}")
 
-    client = agent.app.test_client()
+    client = app.test_client()
     response = client.post("/alert", json={"alerts": []})
     if response.status_code != 401:
         raise SystemExit(f"unauthorized alert accepted: {response.status_code}")
