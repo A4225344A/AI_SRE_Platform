@@ -905,9 +905,6 @@
 
 .hero-panel {
   display: grid;
-  /* The MTTR trend chart (TrendCard) is deferred — see the explanation in App.tsx —
-     so this uses a single column for now. Restore the two-column
-     minmax(0, 1fr) 320px layout when TrendCard is re-enabled. */
   grid-template-columns: 1fr;
   gap: 18px;
   margin-bottom: 14px;
@@ -947,51 +944,6 @@
   font-weight: 800;
   white-space: nowrap;
 }
-
-/* TrendCard (MTTR trend chart) is deferred — see the explanation next to the
-   TrendCard definition in App.tsx. Commented out along with the component;
-   re-enable both together when TrendCard is turned back on.
-
-.trend-card {
-  min-width: 0;
-  border: 1px solid var(--color-line);
-  border-radius: 10px;
-  background: var(--color-surface-soft);
-  padding: 14px;
-}
-
-.trend-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.trend-head strong {
-  display: block;
-  margin-top: 6px;
-  font: 800 22px/1 var(--font-mono);
-}
-
-.trend-card svg {
-  width: 100%;
-  height: 112px;
-  margin-top: 8px;
-}
-
-.trend-line {
-  fill: none;
-  stroke: var(--color-chart);
-  stroke-width: 4;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.trend-fill {
-  fill: var(--color-chart-fill);
-}
-
-*/
 
 .work-grid {
   display: grid;

@@ -57,7 +57,7 @@ metadata: { name: litellm-config }
 data:
   config.yaml: |
     model_list:
-      # "judge" is an abstract alias -- swapping the underlying model here requires no changes to agent.py.
+      # "judge" is an abstract alias -- swapping the underlying model here requires no changes to the agent.
       - model_name: judge
         litellm_params:
           model: bedrock/jp.anthropic.claude-haiku-4-5-20251001-v1:0

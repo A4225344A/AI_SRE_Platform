@@ -10,7 +10,7 @@
 # Trade-off: SNS only delivers to a fixed list of subscribers who have confirmed a subscription
 # to this topic - it can't dynamically target arbitrary recipients the way SES could via
 # service_catalog. The actual recipient list is maintained manually by the operator with
-# `aws sns subscribe`; agent.py is only responsible for publishing to a single topic.
+# `aws sns subscribe`; the agent is only responsible for publishing to a single topic.
 
 resource "aws_sns_topic" "ai_agent_alerts" {
   name = "${var.project_name}-ai-agent-alerts"
